@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">简体中文</a> · <a href="README.en.md">English</a> · <a href="README.ja.md">日本語</a> ·
+  <a href="README.md">简体中文</a> · <a href="README.en.md">English</a> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a> ·
   <a href="https://github.com/Aenvo/MuseLink/releases/latest">Download latest</a> ·
   <a href="#quick-start">Quick start</a> · <a href="#build-from-source">Build from source</a> ·
   <a href="CHANGELOG.en.md">Changelog</a>
@@ -80,7 +80,7 @@ These screenshots show the MuseLink interface with sample folders, a demo addres
 | Remote file tools | Let Muse search rapidly by file name, list folders, read and write files, and create folders, with chunked large-file reads and `raw=1` raw binary streaming. |
 | Controlled command execution | Off by default; when enabled, lets Muse remotely run developer tools and controlled PowerShell/cmd inside authorized project subfolders under a per-workspace Windows write-restricted sandbox and 3-tier local approval dialog. |
 | Dedicated tokens | Issue separate tokens for multiple Muses under **Connection** (stored as SHA-256 hashes only with one-time reveal), scope per-token operations and folders, copy tailored setup instructions, toggle/rotate/revoke individually, sync Muse names automatically, and audit caller sources with automatic token redaction. |
-| Desktop controls | Filter and search logs by time range, result, scope, and keyword; inspect disk usage, clear or export logs (`JSONL`/`CSV`), and manage the local file index under **Settings → Data**; supports in-app update checks, dismissible update notices, synced in-app changelog/release-notes modals, silent launch at startup, configurable minimize-to-tray on close, clean child-process teardown on exit, and Simplified Chinese / English / Japanese UI. |
+| Desktop controls | Filter and search logs by time range, result, scope, and keyword; inspect disk usage, clear or export logs (`JSONL`/`CSV`), and manage the local file index under **Settings → Data**; supports in-app update checks, dismissible update notices, synced in-app changelog/release-notes modals, silent launch at startup, configurable minimize-to-tray on close, clean child-process teardown on exit, and Simplified Chinese / English / Japanese / Korean UI. |
 
 ## Download and install
 
@@ -90,7 +90,7 @@ Choose a Windows x64, Linux x64, or macOS Universal (Apple Silicon & Intel) buil
 | --- | --- |
 | Windows Portable | Download `MuseLink-<version>-windows-x64-portable.zip`, extract the entire archive, and run `muse-connector.exe` (supports update alerts with a direct download link). |
 | Windows Installer | Download `MuseLink-<version>-windows-x64-setup.exe` and run the installer (supports Minisign-verified in-app updates with automatic restart under **About → Check for updates**). |
-| Linux AppImage | Download `MuseLink-<version>-linux-x64.AppImage`, make it executable, and run it directly (supports Minisign-verified in-app updates with automatic restart). |
+| Linux AppImage | Download `MuseLink-<version>-x86_64.AppImage`, make it executable, and run it directly (supports Minisign-verified in-app updates with automatic restart, plus embedded update info and `.zsync` for AppImageUpdate). |
 | Linux deb | Download `MuseLink-<version>-linux-x64.deb` and install via your package manager (supports update alerts, release notes, and direct download links). |
 | macOS Installer (Universal) | Download `MuseLink-<version>-macos-universal.dmg`, open it, and drag `MuseLink.app` into `Applications` (Apple Silicon & Intel; supports update alerts and direct download links). |
 | macOS Portable (Universal) | Download `MuseLink-<version>-macos-universal.app.zip` and extract `MuseLink.app` directly. |
@@ -117,7 +117,7 @@ For the default connection method, install [Tailscale](https://tailscale.com/dow
 
 When connecting several computers, give each one a distinct device name, its own connector, and its own token. Ask Muse for the device by name, for example, “Find `hello.txt` on Laptop.” To rename a connected device, save the new name under **Connection**, then copy the rename instructions and paste them into Muse. The pending status clears when Muse sends its confirmation. You can also check the new name in Muse and confirm it manually under **Connection**.
 
-File indexing starts in the background after you first save permissions (Windows uses bundled Everything when available; macOS uses system Spotlight and falls back automatically to the built-in directory index for paths Spotlight does not cover). Create, rotate, toggle, revoke, or scope individual Muse tokens under **Connection**; manage local data, file index usage/rebuilds, log cleanup/export, and bulk token revocation under **Settings → Data**. Configure display language (auto-detected from the system locale on first launch with English as the default outside Chinese/Japanese locales), silent startup launch, and minimize-to-tray on close under **Settings → General**. If you still need early File Bridge (`/api/*`) compatibility, toggle the legacy `/api` interface and manage its separate token under **Settings → Compatibility** (not needed for MuseLink v0.1.0+ users).
+File indexing starts in the background after you first save permissions (Windows uses bundled Everything when available; macOS uses system Spotlight and falls back automatically to the built-in directory index for paths Spotlight does not cover). Create, rotate, toggle, revoke, or scope individual Muse tokens under **Connection**; manage local data, file index usage/rebuilds, log cleanup/export, and bulk token revocation under **Settings → Data**. Configure display language (auto-detected from the system locale on first launch with English as the default outside Chinese/Japanese/Korean locales), silent startup launch, and minimize-to-tray on close under **Settings → General**. If you still need early File Bridge (`/api/*`) compatibility, toggle the legacy `/api` interface and manage its separate token under **Settings → Compatibility** (not needed for MuseLink v0.1.0+ users).
 
 ## Access and connection boundaries
 

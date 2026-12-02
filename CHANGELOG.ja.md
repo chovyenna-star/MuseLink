@@ -1,8 +1,27 @@
 # 変更履歴
 
-[简体中文](CHANGELOG.md) · [English](CHANGELOG.en.md) · [日本語](CHANGELOG.ja.md) · [README に戻る](README.ja.md)
+[简体中文](CHANGELOG.md) · [English](CHANGELOG.en.md) · [日本語](CHANGELOG.ja.md) · [한국어](CHANGELOG.ko.md) · [README に戻る](README.ja.md)
 
 このファイルは MuseLink の機能追加、セキュリティ強化、不具合修正を記録し、リポジトリのプッシュおよびリリースと同期して更新されます。
+
+## [Unreleased]
+
+### 不具合修正と改善
+- **日本語ローカライズの品質改善**（[#20](https://github.com/Aenvo/MuseLink/pull/20) · [@ozekimasaki](https://github.com/ozekimasaki)）：日本語 UI のフォントスタックをロケール対応に修正し、中国語由来の「本機」表記とコネクタ名「Muse 本機ファイル」を自然な日本語に改め、README.ja.md の技術記述を英語版・実装と一致させました。
+  - `index.css` に `:lang(ja)` / `:lang(ko)` 別のフォントスタックを追加し、Windows で日本語・韓国語が Microsoft YaHei の中国語字形で表示される問題を修正しました。
+  - `agent-setup.ts` のコネクタ表示名を「Muse ローカルファイル」（英語: Muse Local Files）に統一。`messages.ts` 日本語カタログの「本機」7 件を「このコンピューター」に修正し、翻訳調の表現を調整、Tailscale のサインイン用語を「サインイン」に統一しました。
+  - `README.ja.md` に SHA-256 派生ワークスペース SID、Windows JobObject 経由の管理下子プロセス回収、4 MiB チャンク推奨のトンネル安定性理由を補完しました。
+
+## [v0.4.1] - 2026-12-01
+
+### 新機能
+- **韓国語（한국어）UI およびドキュメント対応を追加**（[#19](https://github.com/Aenvo/MuseLink/pull/19) · ネイティブ校正 [@mingyu_wtf](https://x.com/mingyu_wtf)）：「設定 → 一般 → 表示言語」から韓国語を選択できるようになり、OS ロケールが韓国語の場合は自動選択され、韓国語版の README・変更履歴も同期収録されました。
+  - フロントエンド（`i18n.tsx`・`messages.ts`・`agent-setup.ts`・`settings.tsx`・`logs.tsx`・`changelog-dialog.tsx`）と Rust 側（`profile.rs`・`tray.rs`・`lib.rs`・`updater.rs`）に `ko` ロケールを組み込み、`README.ko.md`・`CHANGELOG.ko.md` を追加するとともに `generate-release-notes.ps1` の韓国語優先度と macOS 案内を整備しました。
+  - 韓国語ネイティブ校正で全 911 件の UI 文言と主要 7 画面を確認し、266 件を改善しました。説明・通知は `~합니다`、依頼は `~해 주세요`、確認は `~하시겠습니까?` に統一し、硬い印象の `~하십시오` 91 件を置き換え、「選択したフォルダーを開けません」「Cloudflare エッジに接続しました」などの誤訳を修正、`메인 창`・`일시 중지`・`데스크톱`・`인덱스` などの用語を統一しました。
+
+### 不具合修正と改善
+- **Linux AppImage のファイル名標準化と AppImageUpdate（`.zsync`）対応**：Linux AppImage の公開ファイル名を `MuseLink-<version>-x86_64.AppImage` に改め、標準の `gh-releases-zsync` 更新情報を埋め込むとともに `.zsync` ファイルを同時配布するようにしました。
+  - `.github/workflows/release.yml`・`generate-updater-manifest.ps1`・`generate-release-notes.ps1` および各言語 `README*.md` を更新し、`.upd_info` セクションの検証／埋め込み後に Minisign `.sig` を整合させたうえで `MuseLink-<version>-x86_64.AppImage.zsync` を生成し、`SHA256SUMS.txt` とリリース資産へ追加しました。
 
 ## [v0.4.0] - 2026-11-30
 

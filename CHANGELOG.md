@@ -1,8 +1,27 @@
 # 更新日志
 
-[简体中文](CHANGELOG.md) · [English](CHANGELOG.en.md) · [日本語](CHANGELOG.ja.md) · [返回 README](README.md)
+[简体中文](CHANGELOG.md) · [English](CHANGELOG.en.md) · [日本語](CHANGELOG.ja.md) · [한국어](CHANGELOG.ko.md) · [返回 README](README.md)
 
 本文件记录 MuseLink / Muse连接器 的功能更新、安全加固与问题修复，随版本发布与推送同步维护。
+
+## [Unreleased]
+
+### 问题修复与体验优化
+- **日语本地化质量改善**（[#20](https://github.com/Aenvo/MuseLink/pull/20)，感谢 [@ozekimasaki](https://github.com/ozekimasaki)）：日语界面字体栈改为按语言区分的回退栈，修正中文直译的「本機」措辞与连接器名「Muse 本機ファイル」为自然日语，并补齐 README.ja.md 相对英文版与实现缺失的技术细节。
+  - `index.css` 新增 `:lang(ja)` / `:lang(ko)` 字体栈，修复 Windows 上日语・韩语以 Microsoft YaHei 中文字形显示的问题。
+  - `agent-setup.ts` 连接器显示名统一为「Muse ローカルファイル」（英文 Muse Local Files）；`messages.ts` 日语目录 7 处「本機」改为「このコンピューター」，调整翻译腔表述，Tailscale 登录用语统一为「サインイン」。
+  - `README.ja.md` 补回 SHA-256 派生工作区 SID、Windows JobObject 回收托管子进程、4 MiB 分片建议的隧道稳定性理由。
+
+## [v0.4.1] - 2026-12-01
+
+### 新增功能
+- **新增韩语（한국어）界面与文档支持**（[#19](https://github.com/Aenvo/MuseLink/pull/19)，感谢 [@mingyu_wtf](https://x.com/mingyu_wtf) 母语校对）：支持在「设置 → 常规 → 界面语言」切换韩语，系统语言为韩语时自动匹配，并同步补齐韩语 README 与更新日志。
+  - 韩语母语审校覆盖全部 911 条界面文案与 7 个主要界面截图，润色 266 条：统一说明与提示用 `~합니다`、请求用 `~해 주세요`、确认用 `~하시겠습니까?`，替换 91 处偏公文腔的 `~하십시오`，修正「无法打开所选文件夹」「已连接 Cloudflare 边缘」等误译，并统一 `메인 창`、`일시 중지`、`데스크톱`、`인덱스` 等用词。
+  - 前端 `i18n.tsx`、`messages.ts`、`agent-setup.ts`、`settings.tsx`、`logs.tsx`、`changelog-dialog.tsx` 与 Rust 侧 `profile.rs`、`tray.rs`、`lib.rs`、`updater.rs` 均接入 `ko` 语言，新增 `README.ko.md` 与 `CHANGELOG.ko.md`，并在 `generate-release-notes.ps1` 中补齐韩语发版说明优先级与 macOS 提示。
+
+### 问题修复与体验优化
+- **Linux AppImage 命名规范化并支持 AppImageUpdate 增量更新**：发布文件名从 `MuseLink-<version>-linux-x64.AppImage` 调整为 `MuseLink-<version>-x86_64.AppImage`，嵌入标准 `gh-releases-zsync` 更新信息并同步发布 `.zsync` 文件。
+  - 更新 `.github/workflows/release.yml`、`generate-updater-manifest.ps1`、`generate-release-notes.ps1` 与全部语言 `README*.md`，在构建后校验/写入 AppImage `.upd_info` 段并同步重签 Minisign `.sig`，随后生成 `MuseLink-<version>-x86_64.AppImage.zsync` 纳入 `SHA256SUMS.txt` 与 Release 附件。
 
 ## [v0.4.0] - 2026-11-30
 

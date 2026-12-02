@@ -1,8 +1,27 @@
 # Changelog
 
-[简体中文](CHANGELOG.md) · [English](CHANGELOG.en.md) · [日本語](CHANGELOG.ja.md) · [Back to README](README.en.md)
+[简体中文](CHANGELOG.md) · [English](CHANGELOG.en.md) · [日本語](CHANGELOG.ja.md) · [한국어](CHANGELOG.ko.md) · [Back to README](README.en.md)
 
 This changelog tracks feature updates, security hardening, and bug fixes for MuseLink, kept in sync with repository pushes and releases.
+
+## [Unreleased]
+
+### Fixes & Improvements
+- **Japanese localization polish** ([#20](https://github.com/Aenvo/MuseLink/pull/20) by [@ozekimasaki](https://github.com/ozekimasaki)): Locale-aware font stacks for the Japanese UI, natural Japanese wording replacing Chinese-derived 「本機」 and the connector name 「Muse 本機ファイル」, and README.ja.md technical details realigned with the English README and the implementation.
+  - Added `:lang(ja)` / `:lang(ko)` font stacks in `index.css`, fixing Japanese/Korean rendering with Microsoft YaHei's Chinese glyph shapes on Windows.
+  - Renamed the connector display name in `agent-setup.ts` to 「Muse ローカルファイル」 (en: Muse Local Files); replaced 本機 with このコンピューター in 7 ja catalog strings, smoothed translationese, and unified Tailscale sign-in terminology to サインイン.
+  - Restored the SHA-256-derived workspace SID, Windows JobObject-based child teardown, and the tunnel-reliability rationale for the 4 MiB chunk recommendation in `README.ja.md`.
+
+## [v0.4.1] - 2026-12-01
+
+### Added
+- **Korean (`한국어`) UI and documentation support** ([#19](https://github.com/Aenvo/MuseLink/pull/19), native review by [@mingyu_wtf](https://x.com/mingyu_wtf)): Added Korean display language selection in **Settings → General**, automatic system locale detection for Korean, and paired Korean README and changelog files.
+  - Wired `ko` across frontend (`i18n.tsx`, `messages.ts`, `agent-setup.ts`, `settings.tsx`, `logs.tsx`, `changelog-dialog.tsx`) and Rust backend (`profile.rs`, `tray.rs`, `lib.rs`, `updater.rs`), added `README.ko.md` and `CHANGELOG.ko.md`, and configured Korean locale priority and macOS first-launch notice in `generate-release-notes.ps1`.
+  - Native Korean review covered all 911 UI strings and 7 main screens, refining 266 strings: unified tone (`~합니다` for descriptions/alerts, `~해 주세요` for requests, `~하시겠습니까?` for confirmations), replaced 91 overly formal `~하십시오` strings, fixed mistranslations such as "Couldn't open the selected folder" and "Connected to the Cloudflare edge", and standardized terms like `메인 창`, `일시 중지`, `데스크톱`, and `인덱스`.
+
+### Fixes & Improvements
+- **Standardized Linux AppImage naming and added AppImageUpdate (`.zsync`) support**: Renamed the Linux AppImage asset to `MuseLink-<version>-x86_64.AppImage`, embedded standard `gh-releases-zsync` update information, and published the companion `.zsync` file alongside each release.
+  - Updated `.github/workflows/release.yml`, `generate-updater-manifest.ps1`, `generate-release-notes.ps1`, and all `README*.md` files to embed/verify `.upd_info` in-place, re-sign the Tauri Minisign `.sig` when patched, and generate `MuseLink-<version>-x86_64.AppImage.zsync` included in `SHA256SUMS.txt` and Release assets.
 
 ## [v0.4.0] - 2026-11-30
 
