@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { toast } from "sonner";
 import {
   Check,
   ChevronDown,
@@ -14,10 +15,12 @@ import {
   Minus,
   Plus,
   RefreshCw,
+  Settings,
   ShieldAlert,
   Trash2,
 } from "lucide-react";
 import { useLanguage } from "@/lib/i18n";
+import { CopyLabel } from "@/components/copy-label";
 import type { Confirmation } from "@/components/feedback";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -30,13 +33,13 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { AppTooltip, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { publicAddress } from "@/lib/setup-progress";
-import { agentTrial, connectorBrief, formatTokenLabel, hasFileGrant, tokenCapabilities } from "@/lib/agent-setup";
+import { agentTrial, connectorBrief, defaultTokenScopes, formatTokenLabel, hasFileGrant, markCollabBriefSynced, tokenCapabilities, tokenTaskPermissions } from "@/lib/agent-setup";
 import type {
   AgentTokenScopes,
   AgentTokenView,
@@ -54,6 +57,7 @@ type EditorState = {
   note: string;
   enabled: boolean;
   scopes: AgentTokenScopes;
+  desktopDecisionOnly: boolean;
   rootMode: "global" | "selected";
   selectedRoots: string[];
 };
@@ -86,14 +90,10 @@ function formatTime(iso: string, language: string) {
   }
 }
 
-function defaultScopesFromPolicy(snapshot: Snapshot): AgentTokenScopes {
-  const policy = snapshot.file_access;
-  return {
-    search: !!policy && policy.search !== "off",
-    read: !!policy && policy.read !== "off",
-    write: !!policy && policy.write !== "off",
-    exec: !!snapshot.exec_supported && !!snapshot.desktop.exec_enabled,
-  };
+function formatDiskAlias(alias: string) {
+  if (alias === "root") return "/";
+  if (alias.startsWith("drive-")) return alias.slice("drive-".length).toUpperCase() + ":";
+  return alias;
 }
 
 function fallbackRootNodes(snapshot: Snapshot): AuthorizedFolderNode[] {
@@ -166,6 +166,9 @@ export default function AgentConnection({
 }) {
   const { language, t, diagnostic } = useLanguage();
   const [clipboard, setClipboard] = useState<{ tokenId: string; instructions: string; copied: boolean } | null>(null);
+  const copyResetTimer = useRef<number | null>(null);
+  const [copiedTokenId, setCopiedTokenId] = useState<string | null>(null);
+  const tokenCopyResetTimer = useRef<number | null>(null);
   const [editor, setEditor] = useState<EditorState | null>(null);
   const [editorError, setEditorError] = useState<string | null>(null);
   const [revealed, setRevealed] = useState<RevealState | null>(null);
@@ -177,6 +180,18 @@ export default function AgentConnection({
   const [treeError, setTreeError] = useState<string | null>(null);
 
   const policy = snapshot.file_access;
+  const globalFullDisk = policy?.mode === "full";
+  const globalDiskSummary = globalFullDisk && policy?.disks && policy.disks.length > 0
+    ? policy.disks.map(formatDiskAlias).join(", ")
+    : null;
+  const globalFolderCount = policy?.mode === "folders" ? Object.keys(policy.roots).length : 0;
+  const globalScopeLabel = globalFullDisk
+    ? globalDiskSummary
+      ? t("整机磁盘（{0}）", globalDiskSummary)
+      : t("整机磁盘")
+    : globalFolderCount > 0
+      ? t("全局 · {0} 个文件夹", globalFolderCount)
+      : t("跟随全局范围");
   const tokens = snapshot.agent_tokens ?? [];
   const hasPermission = hasFileGrant(policy) && !snapshot.setup_error;
   const ready = hasPermission && snapshot.agent_ready;
@@ -184,12 +199,59 @@ export default function AgentConnection({
   const busy = !!bridge.busy;
   const canCreate = hasPermission && tokens.length < 32;
   const execSupported = !!snapshot.exec_supported;
-  const execEnabled = !!snapshot.desktop.exec_enabled;
+  const execEnabled = snapshot.exec_enabled;
   const openFolderTip = isMacOS() ? t("点击在访达中打开") : t("点击在文件管理器中打开");
 
+  const clearInstructionCopiedFeedback = () => {
+    if (copyResetTimer.current !== null) {
+      window.clearTimeout(copyResetTimer.current);
+      copyResetTimer.current = null;
+    }
+    setClipboard((prev) => (prev?.copied ? null : prev));
+  };
+
+  const clearTokenCopiedFeedback = () => {
+    if (tokenCopyResetTimer.current !== null) {
+      window.clearTimeout(tokenCopyResetTimer.current);
+      tokenCopyResetTimer.current = null;
+    }
+    setCopiedTokenId(null);
+  };
+
+  const clearCopiedFeedback = () => {
+    clearInstructionCopiedFeedback();
+    clearTokenCopiedFeedback();
+  };
+
+  const markTokenCopied = (tokenId: string) => {
+    clearInstructionCopiedFeedback();
+    if (tokenCopyResetTimer.current !== null) {
+      window.clearTimeout(tokenCopyResetTimer.current);
+      tokenCopyResetTimer.current = null;
+    }
+    setCopiedTokenId(tokenId);
+    tokenCopyResetTimer.current = window.setTimeout(() => {
+      tokenCopyResetTimer.current = null;
+      setCopiedTokenId((prev) => (prev === tokenId ? null : prev));
+    }, 2000);
+  };
+
   useEffect(() => {
+    if (copyResetTimer.current !== null) {
+      window.clearTimeout(copyResetTimer.current);
+      copyResetTimer.current = null;
+    }
     setClipboard(null);
   }, [deviceName.saved, origin]);
+
+  useEffect(() => () => {
+    if (copyResetTimer.current !== null) {
+      window.clearTimeout(copyResetTimer.current);
+    }
+    if (tokenCopyResetTimer.current !== null) {
+      window.clearTimeout(tokenCopyResetTimer.current);
+    }
+  }, []);
 
   useEffect(() => {
     if (!editor) return;
@@ -216,59 +278,105 @@ export default function AgentConnection({
     };
   }, [editor?.mode, editor?.token?.id]);
 
-  const instructionsForToken = (token: AgentTokenView) => {
-    if (!origin || !deviceName.canCopy || !token.enabled || !token.has_effective_grant) return null;
+  const instructionsForToken = (token: AgentTokenView, overrideOrigin?: string | null) => {
+    const effectiveOrigin = overrideOrigin !== undefined ? overrideOrigin : origin;
+    if (!effectiveOrigin || !deviceName.canCopy || !token.enabled || !token.has_effective_grant) return null;
     const trial = agentTrial(t, policy, null, token);
     return connectorBrief(
       language,
-      origin,
+      effectiveOrigin,
       trial.instruction,
       deviceName.saved,
-      tokenCapabilities(token),
+      tokenCapabilities(token, Boolean(snapshot.agent_tasks?.enabled)),
       token.note,
+      snapshot.desktop.provider.kind === "tailscale_serve",
+      snapshot.platform,
     );
   };
 
-  const disabledInstructionsReason = (token: AgentTokenView): string | null => {
+  const disabledInstructionsReason = (token: AgentTokenView, overrideOrigin?: string | null): string | null => {
+    const effectiveOrigin = overrideOrigin !== undefined ? overrideOrigin : origin;
     if (!token.enabled) return t("该令牌已停用，启用后可复制接入说明");
     if (!token.has_effective_grant) return t("当前令牌没有可用权限，请检查文件权限或编辑此令牌");
-    if (!origin) return t("请先在右上角开启连接");
+    if (!effectiveOrigin) return t("请先在右上角开启连接");
     if (!deviceName.canCopy) return t(deviceName.dirty ? "请先保存或取消设备名称的更改" : "请先保存设备名称");
     return null;
   };
 
-  const copyInstructions = async (token: AgentTokenView) => {
-    const instructions = instructionsForToken(token);
+  const copyInstructions = async (token: AgentTokenView, overrideOrigin?: string | null) => {
+    const instructions = instructionsForToken(token, overrideOrigin);
     if (!instructions || busy) return;
+    let copied = false;
     try {
       await navigator.clipboard.writeText(instructions);
-      setClipboard({ tokenId: token.id, instructions, copied: true });
+      copied = true;
     } catch {
-      setClipboard({ tokenId: token.id, instructions, copied: false });
+      try {
+        const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        const container = document.activeElement?.closest('[role="dialog"]') ?? document.body;
+        const textarea = document.createElement("textarea");
+        textarea.value = instructions;
+        textarea.setAttribute("readonly", "");
+        textarea.style.position = "fixed";
+        textarea.style.top = "0";
+        textarea.style.left = "0";
+        textarea.style.opacity = "0";
+        textarea.style.pointerEvents = "none";
+        container.appendChild(textarea);
+        textarea.focus({ preventScroll: true });
+        textarea.select();
+        copied = document.execCommand("copy");
+        container.removeChild(textarea);
+        previousFocus?.focus({ preventScroll: true });
+      } catch {
+        copied = false;
+      }
+    }
+    if (copyResetTimer.current !== null) {
+      window.clearTimeout(copyResetTimer.current);
+      copyResetTimer.current = null;
+    }
+    setClipboard({ tokenId: token.id, instructions, copied });
+    if (copied) {
+      if (snapshot.agent_tasks?.enabled) {
+        markCollabBriefSynced(snapshot.profile);
+      }
+      clearTokenCopiedFeedback();
+      toast.success(t("说明已复制，可以发给 Muse。"));
+      copyResetTimer.current = window.setTimeout(() => {
+        copyResetTimer.current = null;
+        setClipboard((prev) => (prev?.copied ? null : prev));
+      }, 2000);
+    } else {
+      toast.error(t("复制失败，请手动选中复制。"));
     }
   };
 
-  const copySecret = async (secret: string) => {
+  const copySecret = async (tokenId: string, secret: string) => {
+    if (busy) return;
     setRevealCopyError(null);
-    const result = await bridge.run(
-      t("正在复制专用令牌"),
-      "copy_secret_text",
-      { secret },
-      t("令牌已安全复制，请粘贴到 Muse 安全卡片"),
-      false,
-    );
-    if (!result.ok) {
-      setRevealCopyError(result.error);
+    try {
+      if (isTauri()) {
+        await invoke("copy_secret_text", { secret });
+      } else {
+        await navigator.clipboard.writeText(secret);
+      }
+      toast.success(t("令牌已安全复制，请粘贴到 Muse 安全卡片"));
+      markTokenCopied(tokenId);
+    } catch (e) {
+      setRevealCopyError(String(e));
     }
   };
 
-  const copyPendingToken = (token: AgentTokenView) => {
-    void bridge.run(
-      t("正在复制专用令牌"),
-      "copy_pending_agent_token",
-      { id: token.id },
-      t("令牌已安全复制，请粘贴到 Muse 安全卡片"),
-    );
+  const copyPendingToken = async (token: AgentTokenView) => {
+    if (busy) return;
+    try {
+      await invoke("copy_pending_agent_token", { id: token.id });
+      toast.success(t("令牌已安全复制，请粘贴到 Muse 安全卡片"));
+      markTokenCopied(token.id);
+    } catch (e) {
+      toast.error(diagnostic(String(e)));
+    }
   };
 
   const openFolderInOs = (path: string) => {
@@ -286,20 +394,28 @@ export default function AgentConnection({
     read: !!policy && policy.read !== "off",
     write: !!policy && policy.write !== "off",
     exec: execSupported && execEnabled,
+    agent_tasks_read: Boolean(
+      snapshot.agent_tasks?.enabled &&
+      policy &&
+      policy.read !== "off",
+    ),
+    agent_tasks_write: Boolean(
+      snapshot.agent_tasks?.enabled &&
+      policy &&
+      policy.read !== "off" &&
+      policy.write !== "off",
+    ),
   };
 
   const openCreateDialog = () => {
     setEditorError(null);
-    const defaults = defaultScopesFromPolicy(snapshot);
-    const ensured = defaults.search || defaults.read || defaults.write || defaults.exec
-      ? defaults
-      : { search: true, read: true, write: false, exec: false };
     setEditor({
       mode: "create",
       token: null,
       note: "",
       enabled: true,
-      scopes: ensured,
+      scopes: defaultTokenScopes(snapshot),
+      desktopDecisionOnly: true,
       rootMode: "global",
       selectedRoots: [],
     });
@@ -312,7 +428,10 @@ export default function AgentConnection({
       token,
       note: token.note,
       enabled: token.enabled,
-      scopes: { ...token.scopes },
+      scopes: { ...token.scopes, agent_tasks: Boolean(token.scopes.agent_tasks) },
+      desktopDecisionOnly:
+        !token.scopes.agent_tasks || !token.scopes.read || !token.scopes.write ||
+        (token.agent_task_role ?? "full_collab") !== "full_collab" || Boolean(token.require_task_approval),
       rootMode: token.roots ? "selected" : "global",
       selectedRoots: token.roots ? [...token.roots] : [],
     });
@@ -382,12 +501,19 @@ export default function AgentConnection({
 
   const submitEditor = async () => {
     if (!editor || busy) return;
+    const requestedWrite = globalAllows.write ? editor.scopes.write : false;
+    const requestedRead = globalAllows.read ? editor.scopes.read : false;
     const effectiveSubmittedScopes: AgentTokenScopes = {
       search: globalAllows.search ? editor.scopes.search : false,
-      read: globalAllows.read ? editor.scopes.read : false,
-      write: globalAllows.write ? editor.scopes.write : false,
-      exec: globalAllows.exec ? editor.scopes.exec : false,
+      read: requestedRead,
+      write: requestedWrite,
+      exec: globalAllows.exec ? editor.scopes.exec
+        : snapshot.sandbox_backend === "unsupported" && !!editor.token?.scopes.exec,
+      agent_tasks: globalAllows.agent_tasks_read
+        ? Boolean(editor.scopes.agent_tasks && requestedRead)
+        : Boolean(editor.token?.scopes.agent_tasks),
     };
+    const taskPermissions = tokenTaskPermissions(effectiveSubmittedScopes, !editor.desktopDecisionOnly);
     if (
       !effectiveSubmittedScopes.search &&
       !effectiveSubmittedScopes.read &&
@@ -407,7 +533,15 @@ export default function AgentConnection({
       const result = await bridge.run<IssuedAgentToken>(
         t("正在创建 Muse 专用令牌"),
         "create_agent_token",
-        { draft: { note: editor.note.trim(), scopes: effectiveSubmittedScopes, roots } },
+        {
+          draft: {
+            note: editor.note.trim(),
+            scopes: effectiveSubmittedScopes,
+            agent_task_inbox_mode: "strict_approval",
+            ...taskPermissions,
+            roots,
+          },
+        },
         t("Muse 专用令牌已创建"),
         false,
       );
@@ -430,6 +564,8 @@ export default function AgentConnection({
           note: editor.note.trim(),
           enabled: editor.enabled,
           scopes: effectiveSubmittedScopes,
+          agent_task_inbox_mode: editor.token.agent_task_inbox_mode ?? "strict_approval",
+          ...taskPermissions,
           roots,
         },
       },
@@ -453,6 +589,9 @@ export default function AgentConnection({
           note: token.note,
           enabled: nextEnabled,
           scopes: token.scopes,
+          agent_task_inbox_mode: token.agent_task_inbox_mode ?? "strict_approval",
+          agent_task_role: token.agent_task_role ?? "full_collab",
+          require_task_approval: Boolean(token.require_task_approval),
           roots: token.roots,
         },
       },
@@ -499,12 +638,12 @@ export default function AgentConnection({
 
   const description = tokens.length === 0
     ? !policy
-      ? t("在「文件权限」保存授权后，即可为不同的 Muse 分别创建独立专用令牌。")
+      ? t("在「权限」保存授权后，即可为不同的 Muse 分别创建独立专用令牌。")
       : !hasPermission
         ? t("保存至少一项访问权限后，即可创建 Muse 专用令牌。")
         : t("为不同的 Muse 创建独立令牌，分别设置操作权限和可访问的目录。")
     : !ready
-      ? t("请检查「文件权限」授权，或至少启用一个有效令牌。")
+      ? t("请检查「权限」授权，或至少启用一个有效令牌。")
       : t("为不同的 Muse 创建独立令牌，分别设置操作权限和可访问的目录。");
 
   const renderTreeNodes = (nodes: AuthorizedFolderNode[], depth: number) =>
@@ -661,16 +800,34 @@ export default function AgentConnection({
                   if (token.effective_read) caps.push(t("读取"));
                   if (token.effective_write) caps.push(t("写入"));
                   if (token.effective_exec) caps.push(t("命令"));
+                  if (token.effective_agent_tasks && snapshot.agent_tasks?.enabled) {
+                    if (token.agent_task_role === "assistant_only") {
+                      caps.push(t("只读协作"));
+                    } else if (
+                      token.agent_task_role === "dispatch_only" ||
+                      token.require_task_approval
+                    ) {
+                      caps.push(t("协作"));
+                    } else {
+                      caps.push(t("协作"));
+                      caps.push(t("审批与验收"));
+                    }
+                  }
 
                   const copyInstrButton = (
                     <Button
                       size="sm"
                       variant="outline"
+                      className="px-2.5"
                       disabled={busy || !tokenInstructions}
                       onClick={() => void copyInstructions(token)}
                     >
-                      {rowCopy?.copied ? <Check data-icon="inline-start" /> : <Clipboard data-icon="inline-start" />}
-                      {rowCopy?.copied ? t("说明已复制") : t("复制接入说明")}
+                      <CopyLabel
+                        copied={!!rowCopy?.copied}
+                        icon={<Clipboard className="size-4 shrink-0" />}
+                        label={t("复制接入说明")}
+                        copiedLabel={t("说明已复制")}
+                      />
                     </Button>
                   );
 
@@ -680,9 +837,29 @@ export default function AgentConnection({
                         <div className="flex min-w-0 flex-col gap-1">
                           <div className="flex flex-wrap items-center gap-2">
                             <KeyRound className="size-3.5 shrink-0 text-muted-foreground" />
-                            <span className={token.muse_name ? "text-sm font-medium text-foreground" : "text-sm text-muted-foreground"}>
-                              {token.muse_name ?? t("等待 Muse 接入同步")}
+                            <span className={token.muse_name || token.last_used_at ? "text-sm font-medium text-foreground" : "text-sm text-muted-foreground"}>
+                              {token.muse_name
+                                ? token.muse_name
+                                : token.last_used_at
+                                  ? t("已接入 · 未同步名称")
+                                  : t("未命名 Muse")}
                             </span>
+                            {!token.muse_name && token.last_used_at ? (
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <span
+                                    tabIndex={0}
+                                    className="inline-flex cursor-help items-center text-muted-foreground hover:text-foreground"
+                                    aria-label={t("名称同步说明")}
+                                  >
+                                    <Info className="size-3.5 translate-y-[0.5px]" />
+                                  </span>
+                                </TooltipTrigger>
+                                <TooltipContent className="max-w-64">
+                                  {t("该令牌已正常接入使用；如需显示 Muse 名称，由 Muse 调用名称同步后会自动更新，不影响正常使用。")}
+                                </TooltipContent>
+                              </Tooltip>
+                            ) : null}
                             {token.note ? (
                               <Badge variant="secondary">{token.note}</Badge>
                             ) : null}
@@ -708,7 +885,7 @@ export default function AgentConnection({
                             <span>
                               {token.roots
                                 ? t("限定 {0} 个目录", token.roots.length)
-                                : t("跟随全局范围")}
+                                : globalScopeLabel}
                             </span>
                             <span>·</span>
                             <span className="tabular-nums">
@@ -743,30 +920,57 @@ export default function AgentConnection({
                           <Button
                             size="sm"
                             variant="outline"
+                            className="px-2.5"
                             disabled={busy}
-                            onClick={() => copyPendingToken(token)}
+                            onClick={() => void copyPendingToken(token)}
                           >
-                            <Copy data-icon="inline-start" />
-                            {t("复制令牌")}
+                            <CopyLabel
+                              copied={copiedTokenId === token.id}
+                              icon={<Copy className="size-4 shrink-0" />}
+                              label={t("复制令牌")}
+                              copiedLabel={t("令牌已复制")}
+                            />
                           </Button>
                         ) : null}
-                        <Button size="sm" variant="ghost" disabled={busy} onClick={() => openEditDialog(token)}>
-                          {t("编辑")}
-                        </Button>
-                        <Button size="sm" variant="ghost" disabled={busy} onClick={() => requestRotate(token)}>
-                          <RefreshCw data-icon="inline-start" />
-                          {t("轮换")}
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          className="text-status-error hover:text-status-error"
-                          disabled={busy}
-                          onClick={() => requestRevoke(token)}
-                        >
-                          <Trash2 data-icon="inline-start" />
-                          {t("撤销")}
-                        </Button>
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          <AppTooltip content={t("编辑令牌")}>
+                            <Button
+                              type="button"
+                              size="icon-sm"
+                              variant="ghost"
+                              disabled={busy}
+                              aria-label={t("编辑令牌")}
+                              onClick={() => openEditDialog(token)}
+                            >
+                              <Settings />
+                            </Button>
+                          </AppTooltip>
+                          <AppTooltip content={t("轮换令牌")}>
+                            <Button
+                              type="button"
+                              size="icon-sm"
+                              variant="ghost"
+                              disabled={busy}
+                              aria-label={t("轮换令牌")}
+                              onClick={() => requestRotate(token)}
+                            >
+                              <RefreshCw />
+                            </Button>
+                          </AppTooltip>
+                          <AppTooltip content={t("撤销令牌")}>
+                            <Button
+                              type="button"
+                              size="icon-sm"
+                              variant="ghost"
+                              className="text-status-error hover:text-status-error"
+                              disabled={busy}
+                              aria-label={t("撤销令牌")}
+                              onClick={() => requestRevoke(token)}
+                            >
+                              <Trash2 />
+                            </Button>
+                          </AppTooltip>
+                        </div>
                       </div>
 
                       {rowCopy && !rowCopy.copied ? (
@@ -794,7 +998,7 @@ export default function AgentConnection({
 
       {/* 新建 / 编辑令牌弹窗 */}
       <Dialog open={editor !== null} onOpenChange={(open) => { if (!open && !busy) setEditor(null); }}>
-        <DialogContent className="max-h-[90vh] max-w-lg gap-4 overflow-y-auto rounded-xl">
+        <DialogContent className="max-h-[90vh] max-w-2xl gap-4 overflow-y-auto rounded-xl">
           <DialogHeader className="gap-1.5">
             <DialogTitle className="text-base font-bold">
               {editor?.mode === "edit" ? t("编辑 Muse 令牌") : t("新建 Muse 专用令牌")}
@@ -809,24 +1013,11 @@ export default function AgentConnection({
           {editor ? (
             <FieldGroup className="gap-4">
               {editor.mode === "edit" && editor.token ? (
-                <div className="flex items-center justify-between gap-2 rounded-md border bg-muted/40 px-3 py-2.5">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <span className="shrink-0 text-caption text-muted-foreground">{t("Muse 名称")}</span>
-                    <span className="truncate text-sm font-medium text-foreground">
-                      {editor.token.muse_name ?? t("等待 Muse 接入同步")}
-                    </span>
-                  </div>
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <span className="inline-flex shrink-0 cursor-help items-center gap-1 text-caption text-muted-foreground">
-                        <span>{t("随 Muse 同步")}</span>
-                        <Info className="size-3.5" />
-                      </span>
-                    </TooltipTrigger>
-                    <TooltipContent className="max-w-64">
-                      {t("由对应 Muse 首次接入或经你同意改名后自动同步，本机不可手动修改。")}
-                    </TooltipContent>
-                  </Tooltip>
+                <div className="flex min-w-0 items-center gap-2 rounded-md border bg-muted/40 px-3 py-2.5">
+                  <span className="shrink-0 text-sm text-muted-foreground">{t("Muse 名称")}</span>
+                  <span className="truncate text-sm font-medium text-foreground">
+                    {editor.token.muse_name ?? (editor.token.last_used_at ? t("未同步（已接入）") : t("等待 Muse 首次接入同步"))}
+                  </span>
                 </div>
               ) : null}
 
@@ -840,9 +1031,6 @@ export default function AgentConnection({
                   placeholder={t("例如：后端开发、只读审阅")}
                   onChange={(event) => setEditor(prev => prev ? { ...prev, note: event.target.value } : null)}
                 />
-                <FieldDescription>
-                  {t("仅保存在本机且 AI 无法修改，用于列表、日志和审批弹窗中快速辨认。")}
-                </FieldDescription>
               </Field>
 
               <div className="flex flex-col gap-2">
@@ -853,7 +1041,9 @@ export default function AgentConnection({
                     ["read", t("读取与列目录"), globalAllows.read],
                     ["write", t("写入与建目录"), globalAllows.write],
                     ...(execSupported ? [["exec", t("执行本机命令"), globalAllows.exec] as const] : []),
+                    ["agent_tasks", t("Agent 任务协作"), globalAllows.agent_tasks_read],
                   ] as const).map(([key, label, globalOn]) => {
+                    const checkedValue = Boolean(editor.scopes[key]);
                     const rowContent = (
                       <label
                         key={key}
@@ -866,11 +1056,29 @@ export default function AgentConnection({
                           {label}
                         </span>
                         <Switch
-                          checked={globalOn ? editor.scopes[key] : false}
+                          checked={globalOn ? checkedValue : false}
                           disabled={!globalOn}
                           onCheckedChange={(checked) => {
                             if (!globalOn) return;
-                            setEditor(prev => prev ? { ...prev, scopes: { ...prev.scopes, [key]: checked } } : null);
+                            setEditor((prev) => {
+                              if (!prev) return null;
+                              const nextScopes = { ...prev.scopes, [key]: checked };
+                              if (key === "agent_tasks" && checked && globalAllows.read) {
+                                nextScopes.read = true;
+                              }
+                              if (key === "read" && !checked && nextScopes.agent_tasks) {
+                                nextScopes.agent_tasks = false;
+                              }
+                              const disablesDecisions =
+                                (key === "agent_tasks" && !checked) ||
+                                (key === "write" && !checked) ||
+                                (key === "read" && !checked);
+                              return {
+                                ...prev,
+                                scopes: nextScopes,
+                                desktopDecisionOnly: disablesDecisions ? true : prev.desktopDecisionOnly,
+                              };
+                            });
                           }}
                         />
                       </label>
@@ -880,13 +1088,89 @@ export default function AgentConnection({
                       return (
                         <Tooltip key={key}>
                           <TooltipTrigger asChild>{rowContent}</TooltipTrigger>
-                          <TooltipContent>{t("需先在「文件权限」开启总开关")}</TooltipContent>
+                          <TooltipContent>
+                            {key === "agent_tasks"
+                              ? t("需先开启本地读取权限，并保持本机 Agent 协作处于开启状态")
+                              : t("需先在「权限」开启总开关")}
+                          </TooltipContent>
                         </Tooltip>
                       );
                     }
                     return rowContent;
                   })}
+
+                  {(() => {
+                    const decisionsAvailable =
+                      globalAllows.agent_tasks_write &&
+                      Boolean(editor.scopes.agent_tasks) &&
+                      editor.scopes.read && editor.scopes.write;
+                    const allowTaskDecisions = decisionsAvailable && !editor.desktopDecisionOnly;
+                    const decisionRow = (
+                      <label
+                        className={cn(
+                          "flex items-center justify-between gap-2 rounded-md border px-3 py-2.5 text-sm",
+                          decisionsAvailable ? "cursor-pointer" : "cursor-not-allowed",
+                        )}
+                      >
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <span
+                            className={cn(
+                              "truncate",
+                              decisionsAvailable ? "text-foreground" : "text-muted-foreground/70",
+                            )}
+                          >
+                            {t("审批与验收任务")}
+                          </span>
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <span
+                                tabIndex={0}
+                                onClick={(event) => event.preventDefault()}
+                                className="inline-flex shrink-0 cursor-help items-center text-muted-foreground hover:text-foreground"
+                                aria-label={t("审批与验收任务")}
+                              >
+                                <Info className="size-3.5 translate-y-[0.5px]" />
+                              </span>
+                            </TooltipTrigger>
+                            <TooltipContent className="max-w-72 leading-5">
+                              {t("允许 Muse 直接批准协作空间内的方案及验收结果（受任务空间规则约束）。关闭时，这些决定只能由人工在本机或远程审批设备手动确认。")}
+                            </TooltipContent>
+                          </Tooltip>
+                        </span>
+                        <Switch
+                          checked={allowTaskDecisions}
+                          disabled={!decisionsAvailable}
+                          onCheckedChange={(checked) => {
+                            if (!decisionsAvailable) return;
+                            setEditor((prev) =>
+                              prev ? { ...prev, desktopDecisionOnly: !checked } : null,
+                            );
+                          }}
+                        />
+                      </label>
+                    );
+
+                    if (!decisionsAvailable) {
+                      return (
+                        <Tooltip>
+                          <TooltipTrigger asChild>{decisionRow}</TooltipTrigger>
+                          <TooltipContent>
+                            {t("需同时开启「写入与建目录」和「Agent 任务协作」")}
+                          </TooltipContent>
+                        </Tooltip>
+                      );
+                    }
+                    return decisionRow;
+                  })()}
                 </div>
+
+                {globalAllows.agent_tasks_read &&
+                editor.scopes.agent_tasks &&
+                (!editor.scopes.write || !globalAllows.agent_tasks_write) ? (
+                  <p className="text-caption text-muted-foreground">
+                    {t("未开启写入权限：此令牌仅可查看任务进度与提供建议，无法派单或审批。")}
+                  </p>
+                ) : null}
               </div>
 
               <Field className="gap-2">
@@ -931,7 +1215,7 @@ export default function AgentConnection({
                       <p className="text-caption text-status-error" role="alert">{treeError}</p>
                     ) : null}
                     <p className="text-caption text-muted-foreground">
-                      {t("仅可从「文件权限」已授权的目录及其子目录中勾选")}
+                      {t("仅可从「权限」已授权的目录及其子目录中勾选")}
                     </p>
                   </>
                 ) : null}
@@ -955,9 +1239,9 @@ export default function AgentConnection({
       </Dialog>
 
       {/* 一次性明文展示弹窗 */}
-      <Dialog open={revealed !== null} onOpenChange={(open) => { if (!open) { setRevealed(null); setRevealCopyError(null); } }}>
+      <Dialog open={revealed !== null} onOpenChange={(open) => { if (!open) { setRevealed(null); setRevealCopyError(null); clearCopiedFeedback(); } }}>
         <DialogContent
-          className="max-w-lg gap-4 rounded-xl"
+          className="max-w-2xl gap-4 rounded-xl"
           onPointerDownOutside={(event) => event.preventDefault()}
         >
           <DialogHeader className="gap-1.5">
@@ -972,57 +1256,95 @@ export default function AgentConnection({
             </DialogDescription>
           </DialogHeader>
 
-          {revealed ? (
-            <div className="flex flex-col gap-3">
-              <div className="flex items-center gap-2 rounded-md border bg-muted/40 p-3">
-                <code className="min-w-0 flex-1 select-text break-all font-mono text-caption text-foreground">
-                  {revealed.visible ? revealed.secret : `${revealed.token.token_hint}  (••••••••••••••••••••)`}
-                </code>
-                <Button
-                  type="button"
-                  size="icon-sm"
-                  variant="ghost"
-                  aria-label={revealed.visible ? t("隐藏明文") : t("显示明文")}
-                  onClick={() => setRevealed(prev => prev ? { ...prev, visible: !prev.visible } : null)}
-                >
-                  {revealed.visible ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
-                </Button>
-              </div>
+          {revealed ? (() => {
+            const revealedOrigin = hasPermission ? publicAddress(snapshot) : null;
+            const revealedInstructions = instructionsForToken(revealed.token, revealedOrigin);
+            const revealedDisabledTip = !revealedInstructions ? disabledInstructionsReason(revealed.token, revealedOrigin) : null;
+            const revealedCopied =
+              !!revealedInstructions &&
+              clipboard?.tokenId === revealed.token.id &&
+              clipboard.instructions === revealedInstructions &&
+              clipboard.copied;
+            const revealedTokenCopied = copiedTokenId === revealed.token.id;
+            const revealedCopyInstrButton = (
+              <Button
+                type="button"
+                size="sm"
+                variant={revealedInstructions ? "default" : "outline"}
+                className="px-2.5"
+                disabled={busy || !revealedInstructions}
+                onClick={() => void copyInstructions(revealed.token, revealedOrigin)}
+              >
+                <CopyLabel
+                  copied={revealedCopied}
+                  icon={<Clipboard className="size-4 shrink-0" />}
+                  label={t("复制接入说明")}
+                  copiedLabel={t("说明已复制")}
+                />
+              </Button>
+            );
+            return (
+              <div className="flex flex-col gap-3">
+                <div className="flex items-center gap-2 rounded-md border bg-muted/40 p-3">
+                  <code className="min-w-0 flex-1 select-text break-all font-mono text-caption text-foreground">
+                    {revealed.visible ? revealed.secret : `${revealed.token.token_hint}  (••••••••••••••••••••)`}
+                  </code>
+                  <Button
+                    type="button"
+                    size="icon-sm"
+                    variant="ghost"
+                    aria-label={revealed.visible ? t("隐藏明文") : t("显示明文")}
+                    onClick={() => setRevealed(prev => prev ? { ...prev, visible: !prev.visible } : null)}
+                  >
+                    {revealed.visible ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+                  </Button>
+                </div>
 
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => void copySecret(revealed.secret)}
-                >
-                  <Copy data-icon="inline-start" />
-                  {t("安全复制令牌")}
-                </Button>
-                {instructionsForToken(revealed.token) ? (
+                <div className="flex flex-wrap gap-2">
+                  {revealedDisabledTip ? (
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <span className="inline-flex">{revealedCopyInstrButton}</span>
+                      </TooltipTrigger>
+                      <TooltipContent>{revealedDisabledTip}</TooltipContent>
+                    </Tooltip>
+                  ) : (
+                    revealedCopyInstrButton
+                  )}
                   <Button
                     type="button"
                     size="sm"
-                    variant="outline"
+                    variant={revealedInstructions ? "outline" : "default"}
+                    className="px-2.5"
                     disabled={busy}
-                    onClick={() => void copyInstructions(revealed.token)}
+                    onClick={() => void copySecret(revealed.token.id, revealed.secret)}
                   >
-                    <Clipboard data-icon="inline-start" />
-                    {t("复制接入说明")}
+                    <CopyLabel
+                      copied={revealedTokenCopied}
+                      icon={<Copy className="size-4 shrink-0" />}
+                      label={t("安全复制令牌")}
+                      copiedLabel={t("令牌已复制")}
+                    />
                   </Button>
+                </div>
+
+                {revealedDisabledTip ? (
+                  <p className="text-caption text-muted-foreground" role="status">
+                    {t("当前暂不可复制接入说明：{0}；就绪后可在下方令牌列表随时复制。", revealedDisabledTip)}
+                  </p>
+                ) : null}
+
+                {revealCopyError ? (
+                  <p className="text-caption text-status-error" role="alert">
+                    {diagnostic(revealCopyError)}
+                  </p>
                 ) : null}
               </div>
-
-              {revealCopyError ? (
-                <p className="text-caption text-status-error" role="alert">
-                  {diagnostic(revealCopyError)}
-                </p>
-              ) : null}
-            </div>
-          ) : null}
+            );
+          })() : null}
 
           <DialogFooter className="gap-2">
-            <Button type="button" onClick={() => { setRevealed(null); setRevealCopyError(null); }}>
+            <Button type="button" onClick={() => { setRevealed(null); setRevealCopyError(null); clearCopiedFeedback(); }}>
               {t("我已妥善保存")}
             </Button>
           </DialogFooter>

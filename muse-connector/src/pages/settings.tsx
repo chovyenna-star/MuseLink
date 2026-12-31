@@ -1,12 +1,16 @@
-import { useState } from "react";
-import { isTauri } from "@tauri-apps/api/core";
+import { useEffect, useState } from "react";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { toast } from "sonner";
 import { useLanguage } from "@/lib/i18n";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Field, FieldGroup, FieldLabel, FieldContent, FieldDescription } from "@/components/ui/field";
 import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import ClearLogsDialog, { type ClearLogsScope } from "@/components/clear-logs-dialog";
+import ArchivedCollabDialog from "@/components/archived-collab-dialog";
 import LogExportDialog from "@/components/log-export-dialog";
+import SearchBackendSection from "@/components/search-backend-section";
 import type { Confirmation } from "@/components/feedback";
 import type { Language } from "@/lib/i18n";
 import { formatBytes, type BridgeModel, type IndexStatus } from "@/lib/use-bridge";
@@ -26,14 +30,57 @@ export default function Settings({
   bridge,
   confirm,
   onManageTokens,
+  clearLogsRequest,
+  onConsumeClearLogsRequest,
 }: {
   bridge: BridgeModel;
   confirm: (value: Confirmation) => void;
   onManageTokens: () => void;
+  clearLogsRequest?: { nonce: number; defaultScope: ClearLogsScope } | null;
+  onConsumeClearLogsRequest?: () => void;
 }) {
-  const { language, t } = useLanguage();
+  const { language, t, diagnostic } = useLanguage();
   const { snapshot: s, busy, run } = bridge;
   const [exportOpen, setExportOpen] = useState(false);
+  const [clearOpen, setClearOpen] = useState(false);
+  const [clearScope, setClearScope] = useState<ClearLogsScope>("all");
+  const [archivedOpen, setArchivedOpen] = useState(false);
+  const [pendingHealthPollSec, setPendingHealthPollSec] = useState<string | null>(null);
+  const [savingHealthPoll, setSavingHealthPoll] = useState(false);
+
+  const changeHealthPollInterval = async (value: string) => {
+    if (savingHealthPoll) return;
+    if (!isTauri()) {
+      await run(
+        t("正在保存状态检查间隔"),
+        "set_health_poll_interval",
+        { intervalSec: Number(value) },
+        t("状态检查间隔已保存"),
+      );
+      return;
+    }
+    setSavingHealthPoll(true);
+    setPendingHealthPollSec(value);
+    try {
+      await invoke("set_health_poll_interval", { intervalSec: Number(value) });
+      await bridge.refresh();
+      toast.success(t("状态检查间隔已保存"));
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      toast.error(diagnostic(message));
+    } finally {
+      setSavingHealthPoll(false);
+      setPendingHealthPollSec(null);
+    }
+  };
+
+  useEffect(() => {
+    if (!clearLogsRequest) return;
+    setClearScope(clearLogsRequest.defaultScope);
+    setClearOpen(true);
+    onConsumeClearLogsRequest?.();
+  }, [clearLogsRequest, onConsumeClearLogsRequest]);
+
   if (!s) return null;
 
   const development = s.profile === "development";
@@ -45,15 +92,34 @@ export default function Settings({
     && indexStatus.state !== "cleared" && indexStatus.state !== "clearing";
   const canRebuildIndex = indexStatus.state === "cleared" && savedSearch;
   const tokenCount = s.agent_tokens.length;
+  const archivedSpacesCount = s.agent_tasks?.archived_spaces_count ?? 0;
+  const archivedTasksCount = s.agent_tasks?.archived_tasks_count ?? 0;
+  const archivedBytes = s.agent_tasks?.archived_bytes ?? 0;
+  const archivedSummary =
+    archivedSpacesCount > 0 && archivedTasksCount > 0
+      ? t(
+          "已归档 {0} 个空间、{1} 项任务 · 占用 {2}",
+          archivedSpacesCount,
+          archivedTasksCount,
+          formatBytes(archivedBytes),
+        )
+      : archivedSpacesCount > 0
+        ? t("已归档 {0} 个空间 · 占用 {1}", archivedSpacesCount, formatBytes(archivedBytes))
+        : archivedTasksCount > 0
+          ? t("已归档 {0} 项任务 · 占用 {1}", archivedTasksCount, formatBytes(archivedBytes))
+          : t("暂无已归档的空间或任务");
   const legacyApiEnabled = s.legacy_api_enabled;
   const canToggleLegacyApi = legacyApiEnabled || s.legacy_api_can_enable;
 
+  const searchBackendMode = s.desktop.search_backend?.mode ?? "auto";
   const indexDescription = `${
     !savedSearch && indexStatus.state === "waiting"
       ? t("保存搜索授权后，连接器会在后台建立索引。")
-      : indexStatus.state === "ready" && s.platform === "macos"
-        ? t("Spotlight 索引已就绪")
-        : t(indexLabels[indexStatus.state])
+      : indexStatus.state === "ready" && searchBackendMode === "external_command"
+        ? t("外部搜索命令已就绪")
+        : indexStatus.state === "ready" && s.platform === "macos"
+          ? t("Spotlight 索引已就绪")
+          : t(indexLabels[indexStatus.state])
   }${indexStatus.bytes != null ? t(" · 占用 {0}", formatBytes(indexStatus.bytes)) : ""}`;
 
   return (
@@ -90,7 +156,7 @@ export default function Settings({
                     ? t("开发模式不修改正式自启项。")
                     : s.autostart === null
                       ? t("无法读取系统注册状态，请稍后重试。")
-                      : t("开启后 Muse连接器 会在你登录电脑后自动启动")}
+                      : t("开启后 MuseLink 会在你登录电脑后自动启动")}
                 </FieldDescription>
               </FieldContent>
               <Switch
@@ -103,7 +169,7 @@ export default function Settings({
             <Field orientation="horizontal">
               <FieldContent>
                 <FieldLabel htmlFor="close-to-tray">{t("关闭时最小化到托盘")}</FieldLabel>
-                <FieldDescription>{t("关闭 Muse连接器 时自动最小化到托盘，不会退出。")}</FieldDescription>
+                <FieldDescription>{t("关闭 MuseLink 时自动最小化到托盘，不会退出。")}</FieldDescription>
               </FieldContent>
               <Switch
                 id="close-to-tray"
@@ -111,6 +177,51 @@ export default function Settings({
                 disabled={!!busy}
                 onCheckedChange={closeToTray => void run(t("正在保存窗口偏好"), "save_preferences", { closeToTray }, t("窗口偏好已保存"))}
               />
+            </Field>
+            <Field orientation="horizontal">
+              <FieldContent>
+                <FieldLabel htmlFor="update-notifications">{t("发现新版本时发送桌面通知")}</FieldLabel>
+                <FieldDescription>{t("后台自动检查到可用更新时，通过系统通知进行提醒。")}</FieldDescription>
+              </FieldContent>
+              <Switch
+                id="update-notifications"
+                checked={s.desktop.update_notifications_enabled ?? true}
+                disabled={!!busy}
+                onCheckedChange={updateNotificationsEnabled => void run(t("正在保存更新提醒偏好"), "save_preferences", { updateNotificationsEnabled }, t("更新提醒偏好已保存"))}
+              />
+            </Field>
+            <Field orientation="horizontal">
+              <FieldContent>
+                <FieldLabel htmlFor="task-notifications">{t("协作任务状态变更时发送桌面通知")}</FieldLabel>
+                <FieldDescription>{t("窗口在后台或最小化时，当任务需要你确认、回答、验收或出现异常时发送系统通知。")}</FieldDescription>
+              </FieldContent>
+              <Switch
+                id="task-notifications"
+                checked={s.desktop.task_notifications_enabled ?? true}
+                disabled={!!busy}
+                onCheckedChange={taskNotificationsEnabled => void run(t("正在保存协作通知偏好"), "save_preferences", { taskNotificationsEnabled }, t("协作通知偏好已保存"))}
+              />
+            </Field>
+            <Field orientation="horizontal">
+              <FieldContent>
+                <FieldLabel htmlFor="health-poll-interval">{t("状态检查间隔")}</FieldLabel>
+                <FieldDescription>{t("连接稳定在线时的后台检查周期；断线或异常时会自动加快重试。")}</FieldDescription>
+              </FieldContent>
+              <Select
+                value={pendingHealthPollSec ?? String(s.desktop.health_poll_interval_sec ?? 15)}
+                disabled={!!busy || savingHealthPoll}
+                onValueChange={value => void changeHealthPollInterval(value)}
+              >
+                <SelectTrigger id="health-poll-interval" className="w-40">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="15">{t("15 秒（默认）")}</SelectItem>
+                  <SelectItem value="30">{t("30 秒")}</SelectItem>
+                  <SelectItem value="60">{t("60 秒")}</SelectItem>
+                  <SelectItem value="120">{t("120 秒")}</SelectItem>
+                </SelectContent>
+              </Select>
             </Field>
           </FieldGroup>
         </CardContent>
@@ -182,8 +293,29 @@ export default function Settings({
             </div>
           </div>
 
-          {/* 3. 日志数据 */}
+          {/* 2.5 搜索引擎 */}
+          <SearchBackendSection bridge={bridge} confirm={confirm} />
+
+          {/* 3. 已归档的协作 */}
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex min-w-0 flex-col gap-1">
+              <p className="text-sm font-medium text-foreground">{t("已归档的协作")}</p>
+              <p className="text-caption text-muted-foreground">{archivedSummary}</p>
+            </div>
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={!!busy || !isTauri()}
+                onClick={() => setArchivedOpen(true)}
+              >
+                {t("管理归档")}
+              </Button>
+            </div>
+          </div>
+
+          {/* 4. 日志数据 */}
+          <div id="settings-logs-row" tabIndex={-1} className="flex flex-col gap-3 rounded-lg focus-visible:outline focus-visible:outline-ring sm:flex-row sm:items-center sm:justify-between">
             <div className="flex min-w-0 flex-col gap-1">
               <p className="text-sm font-medium text-foreground">{t("日志数据")}</p>
               <p className="text-caption text-muted-foreground">
@@ -195,12 +327,10 @@ export default function Settings({
                 variant="ghost"
                 size="sm"
                 disabled={!!busy || !isTauri()}
-                onClick={() => confirm({
-                  title: t("清除所有日志？"),
-                  description: t("将清空内存缓存并删除本机历史日志文件，此操作不可恢复。"),
-                  action: t("清除日志"),
-                  execute: async () => (await run(t("正在清除日志"), "clear_logs", undefined, t("日志已清除"))).ok,
-                })}
+                onClick={() => {
+                  setClearScope("all");
+                  setClearOpen(true);
+                }}
               >
                 {t("清除日志")}
               </Button>
@@ -262,7 +392,7 @@ export default function Settings({
             <FieldContent>
               <FieldLabel htmlFor="legacy-api-enabled">{t("旧版 /api 接口")}</FieldLabel>
               <FieldDescription>
-                {t("仅用于兼容早期 File Bridge（/api/*），需先在「文件权限」保存指定文件夹后才可开启；Muse连接器 v0.1.0 及以上用户无需开启。")}
+                {t("仅用于兼容早期 File Bridge（/api/*），需先在「权限」保存指定文件夹后才可开启；MuseLink v0.1.0 及以上用户无需开启。")}
               </FieldDescription>
             </FieldContent>
             <Switch
@@ -327,6 +457,18 @@ export default function Settings({
         </CardContent>
       </Card>
 
+      <ClearLogsDialog
+        open={clearOpen}
+        onOpenChange={setClearOpen}
+        bridge={bridge}
+        defaultScope={clearScope}
+      />
+      <ArchivedCollabDialog
+        open={archivedOpen}
+        onOpenChange={setArchivedOpen}
+        bridge={bridge}
+        confirm={confirm}
+      />
       <LogExportDialog open={exportOpen} onOpenChange={setExportOpen} bridge={bridge} />
     </div>
   );

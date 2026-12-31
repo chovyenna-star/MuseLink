@@ -26,13 +26,65 @@ const MAX_MUSE_NAME_CHARS: usize = 32;
 const IDENTITY_RATE_WINDOW: Duration = Duration::from_secs(60);
 const IDENTITY_RATE_LIMIT: u32 = 5;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTaskInboxMode {
+    #[default]
+    StrictApproval,
+    NotifyDirect,
+}
+
+/// 令牌级协作角色边界（Bots 四级授权思路的后端硬执行层）：
+/// - `AssistantOnly`：零写权项目助理，只读盯盘、对账与非否决 `advise`，不可写文件、执行命令、发 `comment` 转向或派单/审批/验收/取消；
+/// - `DispatchOnly`：受控协作者，可派单、答复澄清、换人与取消，但方案批准/打回与验收拍板强制归主人桌面端；
+/// - `FullCollab`：完整协作（兼容存量令牌默认行为）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTaskRole {
+    AssistantOnly,
+    DispatchOnly,
+    #[default]
+    FullCollab,
+}
+
+impl AgentTaskRole {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::FullCollab)
+    }
+
+    pub fn allows_dispatch(self) -> bool {
+        !matches!(self, Self::AssistantOnly)
+    }
+
+    pub fn allows_decisions(self) -> bool {
+        matches!(self, Self::FullCollab)
+    }
+
+    pub fn allows_requeue_or_answer(self) -> bool {
+        !matches!(self, Self::AssistantOnly)
+    }
+
+    pub fn allows_cancel(self) -> bool {
+        !matches!(self, Self::AssistantOnly)
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AgentTokenScopes {
     pub search: bool,
     pub read: bool,
     pub write: bool,
     pub exec: bool,
+    #[serde(default = "default_true")]
+    pub agent_tasks: bool,
 }
 
 impl Default for AgentTokenScopes {
@@ -42,6 +94,7 @@ impl Default for AgentTokenScopes {
             read: true,
             write: true,
             exec: true,
+            agent_tasks: true,
         }
     }
 }
@@ -56,7 +109,7 @@ impl AgentTokenScopes {
     }
 
     pub fn any_enabled(self) -> bool {
-        self.search || self.read || self.write || self.exec
+        self.search || self.read || self.write || self.exec || self.agent_tasks
     }
 }
 
@@ -76,11 +129,19 @@ pub struct AgentTokenRecord {
     pub token_hint: String,
     pub enabled: bool,
     pub scopes: AgentTokenScopes,
+    #[serde(default)]
+    pub agent_task_inbox_mode: AgentTaskInboxMode,
+    #[serde(default, skip_serializing_if = "AgentTaskRole::is_default")]
+    pub agent_task_role: AgentTaskRole,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_task_approval: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roots: Option<BTreeSet<String>>,
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used_at: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub rotation_epoch: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,7 +157,7 @@ pub(crate) struct LoadedAgentToken {
     pub digest: [u8; 32],
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct AgentPrincipal {
     pub token_id: String,
     pub muse_name: Option<String>,
@@ -104,6 +165,10 @@ pub(crate) struct AgentPrincipal {
     pub note: String,
     pub token_hint: String,
     pub scopes: AgentTokenScopes,
+    #[allow(dead_code)]
+    pub agent_task_inbox_mode: AgentTaskInboxMode,
+    pub agent_task_role: AgentTaskRole,
+    pub require_task_approval: bool,
     pub roots: Option<BTreeSet<String>>,
 }
 
@@ -116,16 +181,29 @@ impl AgentPrincipal {
             note: record.note.clone(),
             token_hint: record.token_hint.clone(),
             scopes: record.scopes,
+            agent_task_inbox_mode: record.agent_task_inbox_mode,
+            agent_task_role: record.agent_task_role,
+            require_task_approval: record.require_task_approval,
             roots: record.roots.clone(),
         }
     }
 
     pub(crate) fn allows_operation(&self, op: Operation) -> bool {
+        if op == Operation::Write && self.agent_task_role == AgentTaskRole::AssistantOnly {
+            return false;
+        }
         self.scopes.permits(op)
     }
 
     pub(crate) fn allows_exec(&self) -> bool {
+        if self.agent_task_role == AgentTaskRole::AssistantOnly {
+            return false;
+        }
         self.scopes.exec
+    }
+
+    pub(crate) fn allows_agent_tasks(&self) -> bool {
+        self.scopes.agent_tasks
     }
 
     pub(crate) fn allows_root(&self, alias: &str) -> bool {
@@ -136,6 +214,34 @@ impl AgentPrincipal {
             || allowed
                 .iter()
                 .any(|entry| split_root_scope(entry).0 == alias)
+    }
+
+    pub(crate) fn allows_relative_path(&self, alias: &str, relative: &str) -> bool {
+        let Some(allowed) = self.roots.as_ref() else {
+            return true;
+        };
+        if allowed.contains(alias) {
+            return true;
+        }
+        let norm_rel = relative.replace('\\', "/");
+        let norm_trimmed = norm_rel.trim_matches('/');
+        if norm_trimmed.is_empty()
+            || norm_trimmed
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return false;
+        }
+        allowed.iter().any(|entry| {
+            let (root_alias, sub) = split_root_scope(entry);
+            root_alias == alias
+                && sub.is_some_and(|prefix| {
+                    norm_trimmed == prefix
+                        || norm_trimmed
+                            .strip_prefix(prefix)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+        })
     }
 
     pub(crate) fn scope_entries(&self) -> Option<&BTreeSet<String>> {
@@ -166,10 +272,16 @@ pub struct AgentTokenDraft {
     #[serde(default)]
     pub scopes: AgentTokenScopes,
     #[serde(default)]
+    pub agent_task_inbox_mode: AgentTaskInboxMode,
+    #[serde(default)]
+    pub agent_task_role: AgentTaskRole,
+    #[serde(default)]
+    pub require_task_approval: bool,
+    #[serde(default)]
     pub roots: Option<BTreeSet<String>>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentTokenUpdate {
     #[serde(default)]
@@ -177,11 +289,18 @@ pub struct AgentTokenUpdate {
     pub enabled: bool,
     pub scopes: AgentTokenScopes,
     #[serde(default)]
+    pub agent_task_inbox_mode: AgentTaskInboxMode,
+    #[serde(default)]
+    pub agent_task_role: AgentTaskRole,
+    #[serde(default)]
+    pub require_task_approval: bool,
+    #[serde(default)]
     pub roots: Option<BTreeSet<String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentTokenView {
+    pub grant_version: String,
     pub id: String,
     pub muse_name: Option<String>,
     pub previous_muse_name: Option<String>,
@@ -190,6 +309,9 @@ pub struct AgentTokenView {
     pub token_hint: String,
     pub enabled: bool,
     pub scopes: AgentTokenScopes,
+    pub agent_task_inbox_mode: AgentTaskInboxMode,
+    pub agent_task_role: AgentTaskRole,
+    pub require_task_approval: bool,
     pub roots: Option<Vec<String>>,
     pub created_at: String,
     pub last_used_at: Option<String>,
@@ -197,6 +319,7 @@ pub struct AgentTokenView {
     pub effective_read: bool,
     pub effective_write: bool,
     pub effective_exec: bool,
+    pub effective_agent_tasks: bool,
     pub effective_roots: Vec<String>,
     pub has_effective_grant: bool,
     pub has_pending_secret: bool,
@@ -215,9 +338,9 @@ pub struct ClientIdentityResult {
     pub changed: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum IdentityUpdateError {
-    Invalid(&'static str),
+    Invalid(String),
     RateLimited,
     NotFound,
     SaveFailed,
@@ -316,31 +439,51 @@ fn is_bidi_or_invisible_spoof(c: char) -> bool {
     )
 }
 
-pub(crate) fn sanitize_note(raw: &str) -> Result<String, &'static str> {
+pub(crate) fn sanitize_note(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.chars().count() > MAX_NOTE_CHARS {
-        return Err("备注长度不能超过 48 个字符");
+        return Err(crate::profile::msg(
+            "备注长度不能超过 48 个字符",
+            "The note cannot exceed 48 characters",
+            "メモは 48 文字以内にしてください",
+            "메모는 48자를 초과할 수 없습니다",
+        ));
     }
     if trimmed
         .chars()
         .any(|c| c.is_control() || is_bidi_or_invisible_spoof(c))
     {
-        return Err("备注包含不允许的控制字符");
+        return Err(crate::profile::msg(
+            "备注包含不允许的控制字符",
+            "The note contains disallowed control characters",
+            "メモに許可されていない制御文字が含まれています",
+            "메모에 허용되지 않은 제어 문자가 포함되어 있습니다",
+        ));
     }
     Ok(trimmed.to_owned())
 }
 
-pub(crate) fn sanitize_muse_name(raw: &str) -> Result<String, &'static str> {
+pub(crate) fn sanitize_muse_name(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     let count = trimmed.chars().count();
     if count == 0 || count > MAX_MUSE_NAME_CHARS {
-        return Err("Muse 名称长度须为 1 至 32 个字符");
+        return Err(crate::profile::msg(
+            "Muse 名称长度须为 1 至 32 个字符",
+            "The Muse name must be 1 to 32 characters",
+            "Muse 名は1〜32文字でなければなりません",
+            "Muse 이름은 1~32자여야 합니다",
+        ));
     }
     if trimmed
         .chars()
         .any(|c| c.is_control() || is_bidi_or_invisible_spoof(c))
     {
-        return Err("Muse 名称包含不允许的控制字符");
+        return Err(crate::profile::msg(
+            "Muse 名称包含不允许的控制字符",
+            "The Muse name contains disallowed control characters",
+            "Muse 名に使用できない制御文字が含まれています",
+            "Muse 이름에 허용되지 않은 제어 문자가 포함되어 있습니다",
+        ));
     }
     Ok(trimmed.to_owned())
 }
@@ -354,12 +497,17 @@ pub(crate) fn split_root_scope(entry: &str) -> (&str, Option<&str>) {
 
 pub(crate) fn sanitize_roots(
     roots: Option<BTreeSet<String>>,
-) -> Result<Option<BTreeSet<String>>, &'static str> {
+) -> Result<Option<BTreeSet<String>>, String> {
     let Some(roots) = roots else {
         return Ok(None);
     };
     if roots.is_empty() {
-        return Err("请至少选择一个授权目录，或设为跟随全局授权");
+        return Err(crate::profile::msg(
+            "请至少选择一个授权目录，或设为跟随全局授权",
+            "Select at least one authorized folder, or set it to follow the global authorization",
+            "認可済みフォルダーを少なくとも1つ選択するか、グローバル認可に従うよう設定してください",
+            "권한이 부여된 폴더를 하나 이상 선택하거나 전역 권한을 따르도록 설정하세요",
+        ));
     }
     let mut normalized = Vec::new();
     for raw in roots {
@@ -371,17 +519,32 @@ pub(crate) fn sanitize_roots(
                 .chars()
                 .any(|c| c.is_control() || is_bidi_or_invisible_spoof(c))
         {
-            return Err("目录范围无效");
+            return Err(crate::profile::msg(
+                "目录范围无效",
+                "The folder scope is invalid",
+                "フォルダーのスコープが無効です",
+                "폴더 범위가 올바르지 않습니다",
+            ));
         }
         let mut segments = Vec::new();
         for seg in trimmed.split('/') {
             if seg.is_empty() || seg == "." || seg == ".." {
-                return Err("目录范围无效");
+                return Err(crate::profile::msg(
+                    "目录范围无效",
+                    "The folder scope is invalid",
+                    "フォルダーのスコープが無効です",
+                    "폴더 범위가 올바르지 않습니다",
+                ));
             }
             segments.push(seg);
         }
         if segments[0].len() > 64 {
-            return Err("目录别名无效");
+            return Err(crate::profile::msg(
+                "目录别名无效",
+                "The folder alias is invalid",
+                "フォルダーのエイリアスが無効です",
+                "폴더 별칭이 올바르지 않습니다",
+            ));
         }
         normalized.push(segments.join("/"));
     }
@@ -402,9 +565,14 @@ pub(crate) fn sanitize_roots(
     Ok(Some(cleaned))
 }
 
-pub(crate) fn validate_token_record(record: &AgentTokenRecord) -> Result<[u8; 32], &'static str> {
+pub(crate) fn validate_token_record(record: &AgentTokenRecord) -> Result<[u8; 32], String> {
     if record.id.trim().is_empty() || record.id.len() > 64 {
-        return Err("无效的令牌 ID");
+        return Err(crate::profile::msg(
+            "无效的令牌 ID",
+            "Invalid token ID",
+            "トークン ID が無効です",
+            "토큰 ID가 올바르지 않습니다",
+        ));
     }
     if let Some(name) = record.muse_name.as_deref() {
         sanitize_muse_name(name)?;
@@ -414,7 +582,12 @@ pub(crate) fn validate_token_record(record: &AgentTokenRecord) -> Result<[u8; 32
     }
     sanitize_note(&record.note)?;
     sanitize_roots(record.roots.clone())?;
-    decode_hex_digest(&record.token_hash).ok_or("无效的令牌哈希")
+    decode_hex_digest(&record.token_hash).ok_or(crate::profile::msg(
+        "无效的令牌哈希",
+        "Invalid token hash",
+        "トークン ハッシュが無効です",
+        "토큰 해시가 올바르지 않습니다",
+    ))
 }
 
 pub(crate) fn load_store(path: &Path) -> io::Result<Vec<LoadedAgentToken>> {
@@ -494,10 +667,200 @@ pub(crate) fn migrate_legacy_record(legacy_secret: &str) -> LoadedAgentToken {
             token_hint: token_hint(legacy_secret),
             enabled: true,
             scopes: AgentTokenScopes::default(),
+            agent_task_inbox_mode: AgentTaskInboxMode::default(),
+            agent_task_role: AgentTaskRole::default(),
+            require_task_approval: false,
             roots: None,
             created_at: now_iso(),
             last_used_at: None,
+            rotation_epoch: 0,
         },
         digest,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn record_for(id: &str, secret: &str) -> AgentTokenRecord {
+        let (_, hash_hex) = hash_secret(secret);
+        AgentTokenRecord {
+            id: id.to_owned(),
+            muse_name: None,
+            previous_muse_name: None,
+            muse_name_updated_at: None,
+            note: String::new(),
+            token_hash: hash_hex,
+            token_hint: token_hint(secret),
+            enabled: true,
+            scopes: AgentTokenScopes::default(),
+            agent_task_inbox_mode: AgentTaskInboxMode::default(),
+            agent_task_role: AgentTaskRole::default(),
+            require_task_approval: false,
+            roots: None,
+            created_at: now_iso(),
+            last_used_at: None,
+            rotation_epoch: 0,
+        }
+    }
+
+    fn loaded_for(id: &str, secret: &str) -> LoadedAgentToken {
+        let record = record_for(id, secret);
+        let digest = decode_hex_digest(&record.token_hash).expect("record hash decodes");
+        LoadedAgentToken { record, digest }
+    }
+
+    fn temp_store_path(label: &str) -> PathBuf {
+        // The store must live in a dedicated directory: on Unix the
+        // credential layer refuses to write into shared locations such as
+        // the system temp directory itself.
+        let dir = std::env::temp_dir().join(format!(
+            "muse-agent-token-store-test-{}-{label}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test store dir");
+        dir.join(AGENT_TOKENS_FILE)
+    }
+
+    fn cleanup_store(path: &Path) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    fn write_store_json(path: &Path, version: u32, records: &[AgentTokenRecord]) -> io::Result<()> {
+        let store = AgentTokenStore {
+            version,
+            tokens: records.to_vec(),
+        };
+        let text = serde_json::to_string(&store).expect("store serializes");
+        std::fs::write(path, text)
+    }
+
+    #[test]
+    fn hash_secret_matches_sha256_and_never_returns_plaintext() {
+        let (digest, hex) = hash_secret("mfa_test-secret");
+        assert_ne!(hex, "mfa_test-secret");
+        assert_eq!(hex.len(), 64);
+        assert_eq!(decode_hex_digest(&hex), Some(digest));
+        // Known answer: the SHA-256 of the empty string.
+        let (_, empty_hex) = hash_secret("");
+        assert_eq!(
+            empty_hex,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn authenticate_index_accepts_the_correct_secret() {
+        let tokens = vec![
+            loaded_for("tok_a", "mfa_first-secret"),
+            loaded_for("tok_b", "mfa_second-secret"),
+        ];
+        assert_eq!(
+            authenticate_index(&tokens, Some("Bearer mfa_first-secret")),
+            Some(0)
+        );
+        assert_eq!(
+            authenticate_index(&tokens, Some("Bearer mfa_second-secret")),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn authenticate_index_rejects_wrong_disabled_and_missing_credentials() {
+        let mut disabled = loaded_for("tok_off", "mfa_disabled-secret");
+        disabled.record.enabled = false;
+        let tokens = vec![loaded_for("tok_a", "mfa_first-secret"), disabled];
+        assert_eq!(
+            authenticate_index(&tokens, Some("Bearer mfa_wrong-secret")),
+            None
+        );
+        assert_eq!(
+            authenticate_index(&tokens, Some("Bearer mfa_disabled-secret")),
+            None
+        );
+        assert_eq!(authenticate_index(&tokens, None), None);
+        assert_eq!(authenticate_index(&tokens, Some("mfa_first-secret")), None);
+    }
+
+    #[test]
+    fn legacy_migration_round_trips_once_and_stays_single() {
+        let legacy_secret = "mfa_legacy-secret";
+        let migrated = migrate_legacy_record(legacy_secret);
+        assert_eq!(migrated.record.id, LEGACY_DEFAULT_TOKEN_ID);
+        assert_ne!(migrated.record.token_hash, legacy_secret);
+        let path = temp_store_path("migration");
+        save_store(&path, std::slice::from_ref(&migrated)).expect("save migrated store");
+        let first = load_store(&path).expect("first load");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].record.id, LEGACY_DEFAULT_TOKEN_ID);
+        // Loading again must not repeat the migration or duplicate the record.
+        let second = load_store(&path).expect("second load");
+        assert_eq!(second.len(), 1);
+        assert_eq!(
+            authenticate_index(&second, Some("Bearer mfa_legacy-secret")),
+            Some(0)
+        );
+        cleanup_store(&path);
+    }
+
+    #[test]
+    fn load_store_rejects_a_foreign_store_version() {
+        let path = temp_store_path("version");
+        write_store_json(
+            &path,
+            STORE_VERSION + 1,
+            &[record_for("tok_a", "mfa_first-secret")],
+        )
+        .expect("write store");
+        assert!(load_store(&path).is_err());
+        cleanup_store(&path);
+    }
+
+    #[test]
+    fn load_store_rejects_too_many_tokens_and_duplicate_ids() {
+        let path = temp_store_path("limits");
+        let many: Vec<AgentTokenRecord> = (0..=MAX_AGENT_TOKENS)
+            .map(|i| record_for(&format!("tok_{i}"), "mfa_first-secret"))
+            .collect();
+        write_store_json(&path, STORE_VERSION, &many).expect("write store");
+        assert!(load_store(&path).is_err());
+        let duplicates = vec![
+            record_for("tok_dup", "mfa_first-secret"),
+            record_for("tok_dup", "mfa_second-secret"),
+        ];
+        write_store_json(&path, STORE_VERSION, &duplicates).expect("write store");
+        assert!(load_store(&path).is_err());
+        cleanup_store(&path);
+    }
+
+    #[test]
+    fn load_store_rejects_an_oversized_store_file() {
+        let path = temp_store_path("oversized");
+        let mut text = String::from("{\"version\":1,\"tokens\":[]}");
+        text.push_str(&" ".repeat(MAX_STORE_BYTES as usize + 1));
+        std::fs::write(&path, text).expect("write oversized store");
+        assert!(load_store(&path).is_err());
+        cleanup_store(&path);
+    }
+
+    #[test]
+    fn validate_and_decode_reject_malformed_values() {
+        let valid = record_for("tok_a", "mfa_first-secret");
+        assert!(validate_token_record(&valid).is_ok());
+        let mut bad_hash = valid.clone();
+        bad_hash.token_hash = "z".repeat(64);
+        assert!(validate_token_record(&bad_hash).is_err());
+        let mut empty_id = valid.clone();
+        empty_id.id = String::new();
+        assert!(validate_token_record(&empty_id).is_err());
+        assert_eq!(decode_hex_digest("abcd"), None);
+        assert_eq!(decode_hex_digest(&"g".repeat(64)), None);
+        let (digest, hex) = hash_secret("mfa_first-secret");
+        assert_eq!(decode_hex_digest(&hex), Some(digest));
     }
 }

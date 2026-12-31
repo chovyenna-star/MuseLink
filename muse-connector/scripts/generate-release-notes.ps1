@@ -363,20 +363,44 @@ $changelogLocaleSet = @($changelogs | ForEach-Object { $_.Locale })
 
 Write-Host ("Discovered changelog locales ({0}): {1}" -f $changelogs.Count, (($changelogs | ForEach-Object { "$($_.Locale) ($($_.FileName))" }) -join ', '))
 
-# Cross-check: every localized README.<locale>.md should have a matching CHANGELOG.<locale>.md.
-$missingLocaleChangelogs = @()
-foreach ($r in $readmeLocales) {
-    if ($r.Locale -notin $changelogLocaleSet) {
-        $missingLocaleChangelogs += "$($r.FileName) -> missing CHANGELOG.$($r.Locale).md"
+# Cross-check: official app locales must keep README and CHANGELOG paired strictly;
+# community README-only translations (e.g. README.es.md) are allowed without failing CI,
+# and once a CHANGELOG.<locale>.md is added it is automatically included in full sync checks.
+$officialAppLocales = @('zh-CN', 'en', 'ja', 'ko')
+$readmeLocaleSet = @($readmeLocales | ForEach-Object { $_.Locale })
+$missingOfficialPairs = @()
+foreach ($loc in $officialAppLocales) {
+    $expectedReadme = if ($loc -eq 'zh-CN') { 'README.md' } else { "README.$loc.md" }
+    $expectedChangelog = if ($loc -eq 'zh-CN') { 'CHANGELOG.md' } else { "CHANGELOG.$loc.md" }
+    if ($loc -notin $readmeLocaleSet) {
+        $missingOfficialPairs += "missing $expectedReadme"
+    }
+    if ($loc -notin $changelogLocaleSet) {
+        $missingOfficialPairs += "missing $expectedChangelog"
     }
 }
-if ($missingLocaleChangelogs.Count -gt 0) {
-    $msg = "Localized README files without matching CHANGELOG files: $($missingLocaleChangelogs -join '; ')"
-    if ($ValidateSync -and -not $AllowMissingChangelog) {
-        throw $msg
-    } else {
-        Write-Warning $msg
+if ($missingOfficialPairs.Count -gt 0 -and -not $AllowMissingChangelog) {
+    throw "Official locale documentation pair check failed: $($missingOfficialPairs -join '; ')"
+}
+
+$communityReadmeOnly = @()
+foreach ($r in $readmeLocales) {
+    if ($r.Locale -notin $changelogLocaleSet -and $r.Locale -notin $officialAppLocales) {
+        $communityReadmeOnly += "$($r.FileName) ($($r.Locale))"
     }
+}
+if ($communityReadmeOnly.Count -gt 0) {
+    Write-Host ("Community README-only locale(s) (no paired CHANGELOG, excluded from release notes): {0}" -f ($communityReadmeOnly -join ', '))
+}
+
+$orphanChangelogs = @()
+foreach ($entry in $changelogs) {
+    if ([string]::IsNullOrWhiteSpace($entry.ReadmeFileName)) {
+        $orphanChangelogs += "$($entry.FileName) -> missing README.$($entry.Locale).md"
+    }
+}
+if ($orphanChangelogs.Count -gt 0 -and $ValidateSync -and -not $AllowMissingChangelog) {
+    throw "Localized CHANGELOG files without matching README files: $($orphanChangelogs -join '; ')"
 }
 
 # Cross-check: all discovered CHANGELOG*.md files must share the exact same set of published versions.
@@ -566,14 +590,14 @@ $blocks += @"
 | ``latest.json`` / ``*.sig`` | 供应用内自动更新器使用的双平台静态更新清单与 Minisign 签名文件。 |
 
 > ⚠️ **macOS 首次启动特别注意（重要）**：
-> - 本版本 macOS 包同时原生支持 **Apple Silicon（M 系列）与 Intel Mac**，兼容 **macOS 14（Sonoma）及更早版本**（最低 macOS 10.13 / 11.0，无需 macOS 15）。
+> - 本版本 macOS 包同时原生支持 **Apple Silicon（M 系列，二进制兼容 macOS 11.0+）与 Intel Mac（二进制兼容 macOS 10.13+）**；完整桌面界面样式推荐 **macOS 13（Ventura）及以上**（旧版 macOS 10.13–12.2 因系统 WKWebView 较旧可能存在样式降级）。
 > - 由于 macOS 包尚未经过 Apple 开发者签名与公证（Notarization），从浏览器下载后首次打开会被 Gatekeeper 拦截，请按以下两步放行：
 >   1. 先双击尝试打开一次 ``MuseLink.app``，被拦截后进入 **系统设置 → 隐私与安全性**，滚动到「安全性」区域点击 **仍要打开**；
 >   2. 若在 macOS Sequoia（15+）上提示「已损坏，无法打开」，在终端执行一次以下命令清除下载隔离属性即可正常打开：
 >      ``````bash
 >      xattr -dr com.apple.quarantine /Applications/MuseLink.app
 >      ``````
-> - 沙箱命令执行（``exec``）目前仅支持 Windows；macOS 与 Linux 支持完整文件 API（搜索 / 列表 / 读取 / 写入 / 建目录）及 Tailscale / Cloudflare 隧道。
+> - Windows、Linux 与 macOS 三端现均完整支持文件 API、写受限沙箱命令执行（``exec``）、跨设备远程审批（``/approval``）及 Tailscale / Cloudflare 隧道（Linux 优先使用 ``bubblewrap`` 并支持 Kernel ≥ 5.13 Landlock 自动回退；macOS 使用系统内置 Seatbelt）。
 
 Windows 版本需要 WebView2；由于未进行商业代码签名，Windows 可能提示未知发布者。
 "@

@@ -18,13 +18,20 @@ pub fn boundary() -> CapabilityBoundary {
         tools: vec![],
     }
 }
-pub fn file_tools_boundary(enabled: bool, exec_enabled: bool) -> CapabilityBoundary {
+pub fn file_tools_boundary(
+    enabled: bool,
+    exec_enabled: bool,
+    agent_tasks_enabled: bool,
+) -> CapabilityBoundary {
     if enabled {
         let mut tools = vec![
             "roots", "desktop", "search", "list", "read", "write", "mkdir",
         ];
         if exec_enabled {
             tools.push("exec");
+        }
+        if agent_tasks_enabled {
+            tools.push("agent_tasks");
         }
         CapabilityBoundary {
             protocol: "agent-file-v1",
@@ -35,8 +42,13 @@ pub fn file_tools_boundary(enabled: bool, exec_enabled: bool) -> CapabilityBound
         boundary()
     }
 }
-pub fn authorize(_credential: CredentialClass, _tool: &str) -> Result<(), &'static str> {
-    Err("Agent/MCP 能力尚未启用")
+pub fn authorize(_credential: CredentialClass, _tool: &str) -> Result<(), String> {
+    Err(crate::profile::msg(
+        "Agent/MCP 能力尚未启用",
+        "Agent/MCP capabilities are not enabled yet",
+        "Agent/MCP 機能はまだ有効になっていません",
+        "Agent/MCP 기능이 아직 활성화되지 않았습니다",
+    ))
 }
 #[cfg(test)]
 mod tests {

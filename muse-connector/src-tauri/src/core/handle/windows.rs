@@ -101,6 +101,7 @@ fn open_absolute(path: &Path, access: u32, share: u32) -> Result<File, Error> {
 
 pub(super) fn open_root(target: &Resolved, access: u32) -> Result<File, Error> {
     let access = access | FILE_READ_ATTRIBUTES;
+    let is_network = crate::core::access::is_network_path(&target.requested_root);
     let file = if target.reject_reparse {
         let volume: PathBuf = target.requested_root.components().take(2).collect();
         if !volume.is_absolute() {
@@ -115,15 +116,26 @@ pub(super) fn open_root(target: &Resolved, access: u32) -> Result<File, Error> {
         if relative.as_os_str().is_empty() {
             open_absolute(&volume, access, SHARE_DIRECTORY)?
         } else {
-            let device = open_absolute(&volume, 0, SHARE_FILE)?;
-            open_relative(
-                &device,
-                relative.as_os_str(),
-                access,
-                FILE_OPEN,
-                FILE_DIRECTORY_FILE,
-                SHARE_DIRECTORY,
-            )?
+            match open_absolute(&volume, 0, SHARE_FILE) {
+                Ok(device) => open_relative(
+                    &device,
+                    relative.as_os_str(),
+                    access,
+                    FILE_OPEN,
+                    FILE_DIRECTORY_FILE,
+                    SHARE_DIRECTORY,
+                )?,
+                // Corporate Windows SMB shares frequently restrict permissions on the
+                // top-level share root while granting full access to a deeper subfolder.
+                // Fall back to opening the authorized root directly and still enforce
+                // reparse + GetFinalPathNameByHandleW checks below.
+                Err(Error::Io(ref err))
+                    if is_network && err.kind() == io::ErrorKind::PermissionDenied =>
+                {
+                    open_absolute(&target.requested_root, access, SHARE_DIRECTORY)?
+                }
+                Err(err) => return Err(err),
+            }
         }
     } else {
         open_absolute(&target.root, access, SHARE_DIRECTORY)?
@@ -147,7 +159,11 @@ pub(super) fn open_root(target: &Resolved, access: u32) -> Result<File, Error> {
         }
         if length < name.len() {
             let actual = OsString::from_wide(&name[..length]);
-            return if Path::new(&actual) == target.root {
+            let actual_path = Path::new(&actual);
+            let matches = actual_path == target.root
+                || (is_network
+                    && crate::core::access::same_windows_path(actual_path, &target.root));
+            return if matches {
                 Ok(file)
             } else {
                 Err(Error::Changed)
@@ -405,10 +421,20 @@ pub(crate) fn mkdir(target: &Resolved) -> Result<(), Error> {
 }
 
 pub(crate) fn write(target: &Resolved, bytes: &[u8]) -> Result<(), Error> {
-    let path = relative(target)?;
-    let name = path.file_name().ok_or(Error::IsDirectory)?;
-    let directories = ensure_directory(target, path.parent().ok_or(Error::Escape)?)?;
-    let directory = directories.last().unwrap();
+    super::write_with(target, |temp| temp.write_all(bytes))
+}
+
+pub(crate) struct StagedWrite {
+    target: Resolved,
+    directories: Vec<File>,
+    name: OsString,
+    original: Option<(u64, u64)>,
+    temp_name: OsString,
+    pub(super) temp: Option<File>,
+    committed: bool,
+}
+
+fn destination(directory: &File, name: &OsStr) -> Result<Option<(u64, u64)>, Error> {
     match open_relative(
         directory,
         name,
@@ -417,39 +443,111 @@ pub(crate) fn write(target: &Resolved, bytes: &[u8]) -> Result<(), Error> {
         FILE_NON_DIRECTORY_FILE,
         SHARE_FILE,
     ) {
-        Ok(_) | Err(Error::Missing) => (),
-        Err(error) => return Err(error),
+        Ok(file) => file_id(&file).map(Some),
+        Err(Error::Missing) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn begin_staged_write(target: &Resolved) -> Result<StagedWrite, Error> {
+    let path = relative(target)?;
+    let name = path.file_name().ok_or(Error::IsDirectory)?;
+    let directories = ensure_directory(target, path.parent().ok_or(Error::Escape)?)?;
+    let directory = directories.last().ok_or(Error::Changed)?;
+    let original = destination(directory, name)?;
+    let (temp_name, temp) = private_temp(directory)?;
+    Ok(StagedWrite {
+        target: super::staged_target(target),
+        directories,
+        name: name.to_owned(),
+        original,
+        temp_name: temp_name.into(),
+        temp: Some(temp),
+        committed: false,
+    })
+}
+
+impl StagedWrite {
+    fn validate(&self, expected: Option<(u64, u64)>) -> Result<(), Error> {
+        // Every component is pinned without FILE_SHARE_DELETE. Re-walk without
+        // creating anything to detect a change above the authorized root too.
+        let mut current = open_root(&self.target, 0)?;
+        let parent = relative(&self.target)?.parent().ok_or(Error::Changed)?;
+        for component in parent.components() {
+            current = open_relative(
+                &current,
+                component.as_os_str(),
+                FILE_READ_ATTRIBUTES,
+                FILE_OPEN,
+                FILE_DIRECTORY_FILE,
+                SHARE_DIRECTORY,
+            )?;
+        }
+        if file_id(&current)? != file_id(self.directories.last().ok_or(Error::Changed)?)?
+            || destination(&current, &self.name)? != expected
+        {
+            return Err(Error::Changed);
+        }
+        Ok(())
     }
 
-    let temp = (0..4)
+    pub(crate) fn commit(mut self) -> Result<(), Error> {
+        let temp = self.temp.as_ref().ok_or(Error::Changed)?;
+        temp.sync_all()?;
+        let directory = self.directories.last().ok_or(Error::Changed)?;
+        // Attribute-only lookup does not require sharing the file's data.
+        if destination(directory, &self.temp_name).map_err(|_| Error::Changed)?
+            != Some(file_id(temp)?)
+        {
+            return Err(Error::Changed);
+        }
+        self.validate(self.original).map_err(|_| Error::Changed)?;
+        rename_inner(temp, directory, &self.name, self.original.is_some())?;
+        // Never disposition the destination on a post-rename verification error.
+        self.committed = true;
+        // FAT/exFAT can reassign FileIndex on rename. Query before closing.
+        let id = file_id(temp)?;
+        drop(self.temp.take());
+        self.validate(Some(id)).map_err(|_| Error::Changed)
+    }
+}
+
+impl Drop for StagedWrite {
+    fn drop(&mut self) {
+        if !self.committed
+            && let Some(temp) = &self.temp
+        {
+            let _ = delete_on_close(temp);
+        }
+    }
+}
+
+/// Create an exclusive (`share_mode = 0`) temporary file inside a pinned directory handle.
+pub(crate) fn private_temp(directory: &File) -> Result<(String, File), Error> {
+    (0..4)
         .find_map(|_| {
             let name = format!(".muse-{}.tmp", crate::core::token::generate());
             match open_relative(
                 directory,
                 OsStr::new(&name),
-                GENERIC_WRITE | DELETE,
+                GENERIC_WRITE | GENERIC_READ | FILE_READ_ATTRIBUTES | DELETE,
                 FILE_CREATE,
                 FILE_NON_DIRECTORY_FILE,
                 0,
             ) {
+                Ok(file) => Some(Ok((name, file))),
                 Err(Error::Exists) => None,
-                result => Some(result),
+                Err(err) => Some(Err(err)),
             }
         })
-        .ok_or(Error::Changed)??;
-    let mut temp = temp;
-    let result = (|| {
-        temp.write_all(bytes)?;
-        temp.sync_all()?;
-        rename(&temp, directory, name)
-    })();
-    if result.is_err() {
-        delete_on_close(&temp)?;
-    }
-    result
+        .ok_or(Error::Changed)?
 }
 
-fn rename(file: &File, directory: &File, name: &OsStr) -> Result<(), Error> {
+pub(crate) fn rename(file: &File, directory: &File, name: &OsStr) -> Result<(), Error> {
+    rename_inner(file, directory, name, true)
+}
+
+fn rename_inner(file: &File, directory: &File, name: &OsStr, replace: bool) -> Result<(), Error> {
     let wide: Vec<u16> = name.encode_wide().collect();
     let name_size = size_of_val(wide.as_slice());
     let size = (offset_of!(FILE_RENAME_INFORMATION, FileName) + name_size)
@@ -459,7 +557,7 @@ fn rename(file: &File, directory: &File, name: &OsStr) -> Result<(), Error> {
     let mut io_status = IO_STATUS_BLOCK::default();
     // The storage is aligned and large enough for both the fixed header and the complete name.
     let status = unsafe {
-        (*info).Anonymous.ReplaceIfExists = true;
+        (*info).Anonymous.ReplaceIfExists = replace;
         (*info).RootDirectory = raw(directory);
         (*info).FileNameLength = name_size as u32;
         let name_buffer = info
@@ -475,10 +573,13 @@ fn rename(file: &File, directory: &File, name: &OsStr) -> Result<(), Error> {
             FileRenameInformation,
         )
     };
-    status_result(status)
+    match status_result(status) {
+        Err(Error::Exists) if !replace => Err(Error::Changed),
+        result => result,
+    }
 }
 
-fn delete_on_close(file: &File) -> Result<(), Error> {
+pub(crate) fn delete_on_close(file: &File) -> Result<(), Error> {
     let mut io_status = IO_STATUS_BLOCK::default();
     let info = FILE_DISPOSITION_INFORMATION { DeleteFile: true };
     let status = unsafe {

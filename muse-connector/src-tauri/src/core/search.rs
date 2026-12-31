@@ -7,16 +7,21 @@ use std::fs::{self, ReadDir};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use super::access::{canonicalize_direct, is_reparse, protected_path, reject_reparse_ancestors};
+pub(crate) mod mixed;
+
+use super::access::{
+    canonicalize_direct, is_network_path, is_reparse, protected_path, reject_network_root_reparse,
+    reject_reparse_ancestors,
+};
 
 const INDEX_VERSION: u32 = 1;
-const DEFAULT_RESULTS: usize = 30;
-const MAX_RESULTS: usize = 100;
-const MAX_RESPONSE_BYTES: usize = 48 * 1024;
+pub(super) const DEFAULT_RESULTS: usize = 30;
+pub(super) const MAX_RESULTS: usize = 100;
+pub(super) const MAX_RESPONSE_BYTES: usize = 48 * 1024;
 const MAX_PATH_BYTES: usize = 8192;
 const MAX_INDEX_ENTRIES: usize = 4_000_000;
 const MAX_INDEX_PATH_BYTES: usize = 384 * 1024 * 1024;
@@ -24,7 +29,7 @@ const MAX_CACHE_BYTES: u64 = 768 * 1024 * 1024;
 const MAX_SCAN_DEPTH: usize = 256;
 const SCAN_BATCH: usize = 2048;
 const SCAN_SLICE: Duration = Duration::from_millis(180);
-const CURSOR_TTL: Duration = Duration::from_secs(300);
+pub(super) const CURSOR_TTL: Duration = Duration::from_secs(300);
 const MAX_CURSORS: usize = 128;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -81,18 +86,50 @@ pub enum SearchError {
     Busy,
     CursorExpired,
     IndexCleared,
+    ExternalUnavailable,
 }
 
 impl fmt::Display for SearchError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
-            Self::Invalid => "搜索参数无效",
-            Self::Cancelled => "搜索已取消",
-            Self::Busy => "搜索正在处理，请稍后重试",
-            Self::CursorExpired => "搜索结果已更新，请重新查询",
-            Self::IndexCleared => "本机索引已清除，请在文件权限中重新建立索引",
+            Self::Invalid => crate::profile::msg(
+                "搜索参数无效",
+                "Invalid search parameters",
+                "検索パラメータが無効です",
+                "검색 매개변수가 올바르지 않습니다",
+            ),
+            Self::Cancelled => crate::profile::msg(
+                "搜索已取消",
+                "The search was cancelled",
+                "検索はキャンセルされました",
+                "검색이 취소되었습니다",
+            ),
+            Self::Busy => crate::profile::msg(
+                "搜索正在处理，请稍后重试",
+                "A search is in progress; try again later",
+                "検索処理中です。しばらくしてから再試行してください",
+                "검색을 처리 중입니다. 잠시 후 다시 시도하세요",
+            ),
+            Self::CursorExpired => crate::profile::msg(
+                "搜索结果已更新，请重新查询",
+                "The search results changed; run the query again",
+                "検索結果が更新されました。もう一度検索してください",
+                "검색 결과가 변경되었습니다. 다시 검색하세요",
+            ),
+            Self::IndexCleared => crate::profile::msg(
+                "本机索引已清除，请在文件权限中重新建立索引",
+                "The local index was cleared; rebuild it in File Permissions",
+                "ローカルインデックスが消去されました。「ファイル権限」でインデックスを再作成してください",
+                "로컬 인덱스가 지워졌습니다. 파일 권한에서 인덱스를 다시 만드세요",
+            ),
+            Self::ExternalUnavailable => crate::profile::msg(
+                "外部搜索命令暂时不可用，请在「设置 → 数据」检查配置",
+                "The external search command is unavailable; check Settings -> Data",
+                "外部検索コマンドを利用できません。「設定 → データ」で設定を確認してください",
+                "외부 검색 명령을 사용할 수 없습니다. 「설정 → 데이터」에서 구성을 확인하세요",
+            ),
         };
-        formatter.write_str(message)
+        formatter.write_str(&message)
     }
 }
 
@@ -224,7 +261,12 @@ impl Scan {
                 self.active_root = root;
                 let path = &scope.roots[root].1;
                 if scope.allowed(path) {
-                    if reject_reparse_ancestors(path).is_ok() {
+                    let reparse_ok = if is_network_path(path) {
+                        reject_network_root_reparse(path).is_ok()
+                    } else {
+                        reject_reparse_ancestors(path).is_ok()
+                    };
+                    if reparse_ok {
                         self.open_directory(path);
                     } else {
                         self.incomplete_roots.insert(root);
@@ -261,10 +303,23 @@ impl Scan {
             } else {
                 continue;
             };
+            let root_path = &scope.roots[self.active_root].1;
             let relative = path
-                .strip_prefix(&scope.roots[self.active_root].1)
+                .strip_prefix(root_path)
                 .ok()
-                .and_then(relative_name);
+                .and_then(relative_name)
+                .or_else(|| {
+                    (is_network_path(root_path)
+                        && protected_path(&path, std::slice::from_ref(root_path)))
+                    .then(|| {
+                        let tail: PathBuf = path
+                            .components()
+                            .skip(root_path.components().count())
+                            .collect();
+                        relative_name(&tail)
+                    })
+                    .flatten()
+                });
             let Some(relative) = relative else {
                 self.incomplete_roots.insert(self.active_root);
                 continue;
@@ -407,6 +462,47 @@ impl Query {
         state.finish()
     }
 
+    pub(super) fn normalized_signature(request: &SearchRequest) -> Result<u64, SearchError> {
+        let limit = request.limit.unwrap_or(DEFAULT_RESULTS);
+        let invalid_dates = matches!((request.modified_since_ms, request.modified_before_ms),
+            (Some(since), Some(before)) if since >= before);
+        if request.name.len() > 512
+            || request.extensions.len() > 32
+            || !(1..=MAX_RESULTS).contains(&limit)
+            || invalid_dates
+            || request
+                .cursor
+                .as_ref()
+                .is_some_and(|token| token.len() > 64 || request.refresh)
+        {
+            return Err(SearchError::Invalid);
+        }
+        let mut extensions = Vec::with_capacity(request.extensions.len());
+        for extension in &request.extensions {
+            let extension = extension.trim_start_matches('.');
+            if extension.is_empty()
+                || extension.len() > 32
+                || extension.contains(['.', '/', '\\', ':'])
+            {
+                return Err(SearchError::Invalid);
+            }
+            extensions.push(extension.to_lowercase());
+        }
+        extensions.sort_unstable();
+        extensions.dedup();
+        let name = request.name.trim().to_lowercase();
+        let mut state = DefaultHasher::new();
+        (
+            request.root.as_deref(),
+            &name,
+            &extensions,
+            request.modified_since_ms,
+            request.modified_before_ms,
+        )
+            .hash(&mut state);
+        Ok(state.finish())
+    }
+
     fn matches_time(&self, modified_ms: Option<u64>) -> bool {
         self.since
             .is_none_or(|since| modified_ms.is_some_and(|time| time >= since))
@@ -475,6 +571,10 @@ struct DirectoryWatch(std::mem::ManuallyDrop<std::os::windows::io::OwnedHandle>)
 #[cfg(windows)]
 impl DirectoryWatch {
     fn new(path: &Path) -> Option<Self> {
+        // Never hold persistent SMB change-notification handles on network shares.
+        if is_network_path(path) {
+            return None;
+        }
         use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
         use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, Storage::FileSystem::*};
         let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -526,11 +626,10 @@ pub struct SearchIndex {
     cache_write: Mutex<()>,
     state: Mutex<State>,
     dirty: AtomicBool,
-    #[cfg(any(windows, target_os = "macos"))]
+    generation: AtomicU64,
     external_pages: Mutex<VecDeque<ExternalCursor>>,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 struct ExternalCursor {
     token: String,
     signature: u64,
@@ -555,14 +654,23 @@ impl SearchIndex {
             cache_write: Mutex::new(()),
             state: Mutex::new(State::default()),
             dirty: AtomicBool::new(false),
-            #[cfg(any(windows, target_os = "macos"))]
+            generation: AtomicU64::new(0),
             external_pages: Mutex::new(VecDeque::new()),
         }
     }
 
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(AtomicOrdering::Acquire)
+    }
+
     pub fn mark_dirty(&self) {
         self.dirty.store(true, AtomicOrdering::Release);
-        #[cfg(any(windows, target_os = "macos"))]
+        self.generation.fetch_add(1, AtomicOrdering::AcqRel);
+        self.external_pages.lock().unwrap().clear();
+    }
+
+    pub(super) fn clear_external_pages(&self) {
+        self.generation.fetch_add(1, AtomicOrdering::AcqRel);
         self.external_pages.lock().unwrap().clear();
     }
 
@@ -751,6 +859,7 @@ impl SearchIndex {
         } else {
             if request.refresh {
                 engine.clear_cache();
+                self.generation.fetch_add(1, AtomicOrdering::AcqRel);
             }
             let roots: Vec<_> = roots.values().cloned().collect();
             let Some(candidates) = engine.query(
@@ -774,7 +883,7 @@ impl SearchIndex {
                 for (root, (alias, base)) in scope.roots.iter().enumerate() {
                     if let Some(entry) = external_entry(&path, root, alias, base, &scope, allows)
                         && query.matches(&entry)
-                        && unique.insert((root, entry.path.clone()))
+                        && unique.insert((root, entry_dedup_key(&entry.path)))
                     {
                         entries.push(entry);
                     }
@@ -847,6 +956,164 @@ impl SearchIndex {
         }
         check_cancel(cancel)?;
         Ok(Some(output))
+    }
+
+    pub(super) fn search_external_command(
+        &self,
+        config: &crate::profile::ExternalSearchConfig,
+        roots: &BTreeMap<String, PathBuf>,
+        excluded: &[PathBuf],
+        request: &SearchRequest,
+        cancel: &AtomicBool,
+        allows: &impl Fn(&str, &str) -> bool,
+    ) -> Result<Result<Option<SearchResponse>, String>, SearchError> {
+        check_cancel(cancel)?;
+        let scope = Arc::new(Scope::new(roots, excluded)?);
+        let query = Query::new(request, &scope)?;
+        if scope.roots.is_empty() {
+            return Ok(Ok(None));
+        }
+        let signature = query.signature();
+        let now = Instant::now();
+        let (entries, position, covered, backend) = if let Some(cursor) = &request.cursor {
+            if !cursor.starts_with("ex-") {
+                return Ok(Ok(None));
+            }
+            let mut pages = self.external_pages.lock().unwrap();
+            pages.retain(|page| page.expires > now);
+            let pos = pages
+                .iter()
+                .position(|page| page.token == *cursor)
+                .ok_or(SearchError::CursorExpired)?;
+            // 单次有效游标：立即消费，避免并发/重放绕过；作用域或条件不一致时同样失效。
+            let page = pages.remove(pos).unwrap();
+            if page.signature != signature || page.scope != scope {
+                return Err(SearchError::CursorExpired);
+            }
+            (page.entries, page.position, page.covered, page.backend)
+        } else {
+            if request.refresh {
+                self.generation.fetch_add(1, AtomicOrdering::AcqRel);
+            }
+            let root_paths: Vec<_> = scope.roots.iter().map(|(_, path)| path.clone()).collect();
+            let candidates = match super::external_search::query(
+                config,
+                &root_paths,
+                &query.name,
+                &query.extensions,
+                query.limit.saturating_mul(4).max(256),
+                super::external_search::DEFAULT_QUERY_TIMEOUT,
+                cancel,
+            ) {
+                Ok(candidates) => candidates,
+                Err(error) => {
+                    if cancel.load(AtomicOrdering::Acquire) {
+                        return Err(SearchError::Cancelled);
+                    }
+                    return Ok(Err(error));
+                }
+            };
+            let covered = candidates.complete;
+            let mut unique = BTreeSet::new();
+            let mut entries = Vec::new();
+            for path in candidates.paths {
+                check_cancel(cancel)?;
+                for (root, (alias, base)) in scope.roots.iter().enumerate() {
+                    if let Some(entry) = external_entry(&path, root, alias, base, &scope, allows)
+                        && query.matches(&entry)
+                        && unique.insert((root, entry_dedup_key(&entry.path)))
+                    {
+                        entries.push(entry);
+                    }
+                }
+            }
+            entries.sort_unstable_by(Entry::rank);
+            (Arc::new(entries), 0, covered, "external")
+        };
+
+        let state = if covered { "ready" } else { "partial" };
+        let mut output = SearchResponse {
+            hits: Vec::new(),
+            complete: covered,
+            scanning: false,
+            next_cursor: None,
+            backend,
+            scopes: scope
+                .roots
+                .iter()
+                .map(|(root, _)| SearchScope {
+                    root: root.clone(),
+                    state,
+                })
+                .collect(),
+            retry_after_ms: None,
+        };
+        let mut bytes = 512;
+        for (index, entry) in entries.iter().enumerate().skip(position) {
+            check_cancel(cancel)?;
+            let path = scope.roots[entry.root].1.join(&entry.path);
+            if path
+                .parent()
+                .is_none_or(|parent| fs::read_dir(parent).is_err())
+            {
+                continue;
+            }
+            let Some(hit) =
+                live_hit(entry, &scope, allows).filter(|hit| query.matches_time(hit.modified_ms))
+            else {
+                continue;
+            };
+            if !add_hit(&mut output, hit, query.limit, &mut bytes) {
+                let token = format!("ex-{}", super::token::generate());
+                let mut pages = self.external_pages.lock().unwrap();
+                pages.retain(|page| page.expires > now);
+                if pages.len() >= 16 {
+                    pages.pop_front();
+                }
+                pages.push_back(ExternalCursor {
+                    token: token.clone(),
+                    signature,
+                    scope,
+                    entries: entries.clone(),
+                    position: index,
+                    covered,
+                    backend,
+                    expires: now + CURSOR_TTL,
+                });
+                output.next_cursor = Some(token);
+                break;
+            }
+        }
+        check_cancel(cancel)?;
+        Ok(Ok(Some(output)))
+    }
+
+    pub(super) fn filter_external_candidates(
+        roots: &BTreeMap<String, PathBuf>,
+        excluded: &[PathBuf],
+        paths: &[PathBuf],
+        allows: &impl Fn(&str, &str) -> bool,
+    ) -> Vec<String> {
+        let Ok(scope) = Scope::new(roots, excluded) else {
+            return Vec::new();
+        };
+        let mut unique = BTreeSet::new();
+        let mut matched = Vec::new();
+        for path in paths {
+            for (root, (alias, base)) in scope.roots.iter().enumerate() {
+                if let Some(entry) = external_entry(path, root, alias, base, &scope, allows)
+                    && unique.insert((root, entry_dedup_key(&entry.path)))
+                {
+                    let display = if entry.path.is_empty() {
+                        alias.clone()
+                    } else {
+                        format!("{alias}/{}", entry.path)
+                    };
+                    matched.push(display);
+                }
+            }
+        }
+        matched
     }
 
     pub(crate) fn claim_pending_scan(&self, cancel: &AtomicBool) -> Option<Arc<()>> {
@@ -945,6 +1212,7 @@ impl SearchIndex {
         if dirty || state.root_stamps != stamps {
             state.cursors.clear();
             state.current = false;
+            self.generation.fetch_add(1, AtomicOrdering::AcqRel);
         }
         if dirty {
             state.scan = None;
@@ -1010,6 +1278,7 @@ impl SearchIndex {
             state.cursors.clear();
             state.root_stamps = stamps;
             state.current = true;
+            self.generation.fetch_add(1, AtomicOrdering::AcqRel);
         }
 
         let completed = if state
@@ -1192,7 +1461,17 @@ fn live_hit(
     })
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+fn entry_dedup_key(relative: &str) -> String {
+    #[cfg(windows)]
+    {
+        relative.to_uppercase()
+    }
+    #[cfg(not(windows))]
+    {
+        relative.to_string()
+    }
+}
+
 fn external_entry(
     path: &Path,
     root: usize,
@@ -1201,15 +1480,22 @@ fn external_entry(
     scope: &Scope,
     allows: &impl Fn(&str, &str) -> bool,
 ) -> Option<Entry> {
-    if !path.is_absolute() || !protected_path(path, &[base.to_path_buf()]) || !scope.allowed(path) {
+    let candidate = super::path_guard::canonical_non_strict(path).ok()?;
+    if !candidate.is_absolute()
+        || !protected_path(&candidate, &[base.to_path_buf()])
+        || !scope.allowed(&candidate)
+    {
         return None;
     }
-    let relative: PathBuf = path.components().skip(base.components().count()).collect();
+    let relative: PathBuf = candidate
+        .components()
+        .skip(base.components().count())
+        .collect();
     let path_relative = relative_name(&relative)?;
-    if !allows(alias, &path_relative) || fs::read_dir(path.parent()?).is_err() {
+    if !allows(alias, &path_relative) || fs::read_dir(candidate.parent()?).is_err() {
         return None;
     }
-    let metadata = fs::symlink_metadata(path).ok()?;
+    let metadata = fs::symlink_metadata(&candidate).ok()?;
     if is_reparse(&metadata) {
         return None;
     }
